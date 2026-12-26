@@ -1,0 +1,18 @@
+Package {
+    name: "talkmaster"
+    version: "0.2.0"
+    toolchain: "0.0.23"
+    entry: "talkmaster.main"
+    deps: [
+        Dep { name: "xml", source: .Blood },
+        Dep { name: "regex", source: .Blood },
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+    ]
+}

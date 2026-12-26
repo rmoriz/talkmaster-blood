@@ -1,0 +1,383 @@
+namespace talkmaster
+
+pub fn regex_escape(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        let cp: u32 = c
+        let ch = std.text.from_scalar(cp)
+        if cp < 128 {
+            let b = cp.to_u8()
+            let meta = b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')' || b == '|' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$' || b == '#' || b == '&' || b == '-' || b == '~'
+            if meta { out.push("\\") }
+        }
+        out.push(ch)
+    }
+    out
+}
+
+pub fn compile_regex(pattern: str, case_insensitive: bool) -> regex.Matcher fails { Error } {
+    let full = if case_insensitive { "(?i)$pattern" } else { pattern.clone() }
+    try {
+        let m = regex.Matcher.compile(full, regex.CompileOptions {})?
+        m
+    } catch {
+        _ => fail error("pronunciation rule is not a valid expression: $pattern"),
+    }
+}
+
+pub fn validate(episode: Episode, root: str, providers: Providers) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let ids = Set.new<str>()
+    for voice in episode.voices {
+        if !ids.insert(voice.id.clone()) { fail error("duplicate id: ${voice.id}") }
+    }
+    for pool in episode.pools {
+        if !ids.insert(pool.id.clone()) { fail error("duplicate id: ${pool.id}") }
+        for item in pool.items {
+            if item.id is .Some(id) {
+                let did = match item.id { .Some(v) => v, .None => "" }
+                if !ids.insert(did.clone()) { fail error("duplicate id: $did") }
+            }
+        }
+    }
+    collect_ids(episode, episode.timeline_root, mut ids)?
+    check_nodes(episode, episode.timeline_root, ids, root)?
+    check_pronunciation(episode)?
+    check_outputs(episode, root)?
+    check_date(episode.date)?
+    check_show_paths(episode, root, providers)?
+}
+
+fn collect_ids(episode: Episode, idx: u64, mut ids: Set<str>) -> () fails { Error } {
+    let node = episode.nodes[idx]
+    if node.id is .Some(id) {
+        let idv = match node.id { .Some(v) => v, .None => "" }
+        if !ids.insert(idv.clone()) { fail error("duplicate id: $idv") }
+    }
+    for c in node.children {
+        collect_ids(episode, c, mut ids)?
+    }
+}
+
+fn check_timing(episode: Episode, idx: u64, ids: Set<str>) -> () fails { Error } {
+    let node = episode.nodes[idx]
+    check_time_ref(node.begin, ids)?
+    check_time_ref(node.end, ids)?
+}
+
+fn check_time_ref(reference: Option<TimeRef>, ids: Set<str>) -> () fails { Error } {
+    match reference {
+        .None => {}
+        .Some(.Anchor { id, .. }) => if !ids.contains(id) { fail error("timing refers to an unknown id: $id") },
+        .Some(_) => {}
+    }
+}
+
+fn check_nodes(episode: Episode, idx: u64, ids: Set<str>, root: str) -> () needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    check_timing(episode, idx, ids)?
+    let node = episode.nodes[idx]
+    match node.kind {
+        .Speech(sp) => {
+            if voice_index(episode, sp.speaker) is .None {
+                fail error("speech uses an unknown voice: ${sp.speaker}")
+            }
+            if sp.units.len() == 0 && sp.src is .None { fail error("speech without text") }
+            if sp.src is .Some(src) {
+                let s = match sp.src { .Some(v) => v, .None => "" }
+                let _ = asset(root, s)?
+            }
+        },
+        .Audio(a) => {
+            let _ = asset(root, a.src)?
+            if a.trim is .Some(tr) {
+                let tr: (f64, f64) = match a.trim { .Some(v) => v, .None => (0.0, 0.0) }
+                let start = tr.0
+                let end = tr.1
+                if end <= start { fail error("trim ends before its start: ${a.src}") }
+            }
+        },
+        .Bed(b) => {
+            let path = asset(root, b.src)?
+            if b.loop_ {
+                if duration_of(path)? <= 0.0 {
+                    fail error("<bed loop=\"true\"> with an empty file: ${b.src}")
+                }
+            }
+        },
+        .Separator(sep) => {
+            if pool_index(episode, sep.pool) is .None {
+                fail error("separator refers to an unknown pool: ${sep.pool}")
+            }
+        },
+        .Chapter(ch) => {
+            match ch.img {
+                .Some(img) => {
+                    if !img.starts_with("http://") && !img.starts_with("https://") {
+                        let _ = asset(root, img)?
+                    }
+                },
+                .None => {}
+            }
+        },
+        .Par => {
+            match node.endsync {
+                .Some(.Id(id)) => {
+                    let found = false
+                    for c in node.children {
+                        if episode.nodes[c].id is .Some(cid) {
+                            let cv = match episode.nodes[c].id { .Some(v) => v, .None => "" }
+                            if cv == id { found = true }
+                        }
+                    }
+                    if !found { fail error("endsync names no child: $id") }
+                },
+                _ => {}
+            }
+            for c in node.children {
+                check_nodes(episode, c, ids, root)?
+            }
+        },
+        .Seq | .Ad => {
+            for c in node.children {
+                check_nodes(episode, c, ids, root)?
+            }
+        },
+        _ => {}
+    }
+}
+
+fn check_pronunciation(episode: Episode) -> () fails { Error } {
+    let protects: Vec<str> = Vec.new()
+    for layer in episode.pronunciation {
+        for rule in layer.rules {
+            if rule is .Protect(p) {
+                let term = match rule { .Protect(x) => x.term, _ => "" }
+                protects.push(term.clone())
+            }
+        }
+    }
+    for layer in episode.pronunciation {
+        for rule in layer.rules {
+            let pattern: str = ""
+            let kind: str = ""
+            match rule {
+                .Sub(sub) => {
+                    pattern = "(?i)(^|[^\\p{L}\\p{N}_])(${regex_escape(sub.wrong)})([^\\p{L}\\p{N}_]|$)"
+                    kind = "sub"
+                },
+                .Rule(r) => {
+                    pattern = r.pattern.clone()
+                    kind = "rule"
+                },
+                _ => continue,
+            }
+            let ci = kind == "rule" && match rule {
+                .Rule(r) => r.flags.contains("i"),
+                _ => false,
+            }
+            let re = compile_regex(pattern, ci)?
+            for term in protects {
+                if regex.is_match(re, term) {
+                    fail error("pronunciation rule matches a protected term: $term")
+                }
+            }
+        }
+    }
+}
+
+struct NullableText { pub value: Option<str> }
+
+fn check_outputs(episode: Episode, root: str) -> () needs { std.sys.Fs } fails { Error } {
+    let seen = Set.new<str>()
+    let assets = Set.new<str>()
+    for pool in episode.pools {
+        for item in pool.items { assets.insert(item.src.clone()) }
+    }
+    collect_node_assets(episode, episode.timeline_root, mut assets)
+    for output in episode.outputs {
+        let _ = relative(output.file)?
+        if !seen.insert(output.file.clone()) { fail error("duplicate output file: ${output.file}") }
+        if assets.contains(output.file) {
+            fail error("output file overwrites a source: ${output.file}")
+        }
+        if !codec_fits(output.container, output.codec) {
+            fail error("codec ${codec_debug(output.codec)} does not fit container ${format_debug(output.container)}: ${output.file}")
+        }
+        if output.bitrate is .Some(_) && !codec_lossy(output.codec) {
+            fail error("bitrate on a lossless output: ${output.file}")
+        }
+        if output.video is .Some(_) && !(output.container is .Mp4) {
+            fail error("video only in mp4: ${output.file}")
+        }
+        if output.video is .Some(_) {
+            let image: str = match output.image {
+                .Some(v) => v,
+                .None => match episode.show.artwork {
+                    .Some(v) => v,
+                    .None => fail error("video without an image (image or artwork): ${output.file}"),
+                },
+            }
+            match output.image {
+                .Some(explicit) => {
+                    let _ = check_output_image(explicit, output.file)?
+                    let _ = asset(root, explicit)?
+                },
+                .None => {
+                    if artwork_parse(image) is .None {
+                        let _ = asset(root, image)?
+                    }
+                }
+            }
+        } else if output.image is .Some(image) {
+            let img = match output.image { .Some(v) => v, .None => "" }
+            let _ = check_output_image(img, output.file)?
+            let _ = asset(root, img)?
+        }
+    }
+}
+
+fn codec_debug(c: Codec) -> str {
+    match c { .Aac => "Aac", .Pcm => "Pcm", .Flac => "Flac", .Mp3 => "Mp3" }
+}
+
+fn format_debug(f: FileFormat) -> str {
+    match f { .Mp4 => "Mp4", .Wav => "Wav", .Flac => "Flac", .Mp3 => "Mp3" }
+}
+
+fn collect_node_assets(episode: Episode, idx: u64, mut out: Set<str>) {
+    let node = episode.nodes[idx]
+    match node.kind {
+        .Audio(a) => { out.insert(a.src.clone()); }
+        .Bed(b) => { out.insert(b.src.clone()); }
+        .Speech(s) => {
+            if s.src is .Some(src) {
+                let v = match s.src { .Some(x) => x, .None => "" }
+                out.insert(v.clone())
+            }
+        },
+        _ => {}
+    }
+    for c in node.children {
+        collect_node_assets(episode, c, mut out)
+    }
+}
+
+fn check_show_paths(episode: Episode, root: str, providers: Providers) -> () needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let show = episode.show
+    if show.artwork is .Some(art) {
+        let artwork = match show.artwork { .Some(v) => v, .None => "" }
+        match artwork_parse(artwork) {
+            .Some(.Card) => {
+                if show.artwork_prompt is .Some(_) { fail error("artwork src=\"card\" takes no prompt") }
+                if show.artwork_provider is .Some(_) || show.artwork_model is .Some(_) {
+                    fail error("artwork src=\"card\" takes no provider or model")
+                }
+                if show.artwork_color is .Some(color) {
+                    let c = match show.artwork_color { .Some(v) => v, .None => "" }
+                    check_color(c)?
+                }
+                check_card_font(root)?
+            },
+            .Some(.Auto) => {
+                if show.artwork_color is .Some(_) { fail error("artwork src=\"auto\" takes no color") }
+                let prompt_ok = match show.artwork_prompt {
+                    .Some(v) => v.trim().len() > 0,
+                    .None => false,
+                }
+                if !prompt_ok { fail error("artwork src=\"auto\" needs a prompt") }
+                let model_ok = match show.artwork_model {
+                    .Some(v) => v.trim().len() > 0,
+                    .None => false,
+                }
+                if !model_ok { fail error("artwork src=\"auto\" needs a model") }
+                let provider_ok = match show.artwork_provider {
+                    .Some(v) => v.trim().len() > 0,
+                    .None => false,
+                }
+                if !provider_ok { fail error("artwork src=\"auto\" needs a provider") }
+                let provider = match show.artwork_provider { .Some(v) => v, .None => "" }
+                check_image_provider(providers, provider)?
+            },
+            .None => {
+                if show.artwork_prompt is .Some(_) || show.artwork_provider is .Some(_) || show.artwork_model is .Some(_) || show.artwork_color is .Some(_) {
+                    fail error("artwork: prompt, provider, model and color only work with src=\"card\" or src=\"auto\"")
+                }
+                let _ = asset(root, artwork)?
+            }
+        }
+    }
+}
+
+fn check_output_image(value: str, output: str) -> () fails { Error } {
+    if artwork_parse(value) is .Some(_) {
+        fail error("output image: generated covers belong on the show artwork, not on image (card, auto): $output")
+    }
+}
+
+fn check_color(value: str) -> () fails { Error } {
+    let v = value.trim()
+    if !v.starts_with("#") || v.len() != 7 {
+        fail error("artwork color is not #rrggbb: $value")
+    }
+    let hex = v[1..]
+    let b: [u8] = hex
+    for i in 0..b.len() {
+        if !std.text.is_ascii_hexdigit(b[i]) { fail error("artwork color is not #rrggbb: $value") }
+    }
+}
+
+fn relative(value: str) -> str fails { Error } {
+    if value.starts_with("/") { fail error("absolute path: $value") }
+    let parts = value.split("/")
+    for p in parts {
+        if p == ".." { fail error("path with ..: $value") }
+    }
+    value.clone()
+}
+
+fn asset(root: str, value: str) -> str needs { std.sys.Fs } fails { Error } {
+    let candidate = relative(value)?
+    let joined = std.path.join(root, candidate)
+    let st = std.sys.Fs.stat(joined) catch { _ => fail error("file is missing: $value") }
+    if !(st.kind is .File) { fail error("not a regular file: $value") }
+    let canonical = std.path.resolve(joined) catch { _ => fail error("file is missing: $value") }
+    if canonical != root && !canonical.starts_with("$root/") {
+        fail error("path leaves the directory: $value")
+    }
+    canonical
+}
+
+fn duration_of(path: str) -> f64 needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffprobe")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-show_entries")
+    std.sys.arg(mut cmd, "format=duration")
+    std.sys.arg(mut cmd, "-of")
+    std.sys.arg(mut cmd, "default=nw=1:nk=1")
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail error("ffprobe cannot be executed") }
+    if !(out.status is .Code { code: 0 }) {
+        fail error("ffprobe fails for $path: ${out.stderr.trim()}")
+    }
+    let v = std.num.parse_f64(out.stdout.trim()) catch { _ => return 0.0 }
+    v
+}
+
+fn check_date(value: str) -> () fails { Error } {
+    let b: [u8] = value
+    if b.len() != 10 || b[4] != '-' || b[7] != '-' {
+        fail error("date is not YYYY-MM-DD: $value")
+    }
+    let year = std.num.parse_i64(value[0..4].trim()) catch { _ => fail error("date: year") }
+    let month = std.num.parse_i64(value[5..7].trim()) catch { _ => fail error("date: month") }
+    let day = std.num.parse_i64(value[8..10].trim()) catch { _ => fail error("date: day") }
+    if month < 1 || month > 12 { fail error("date: month outside 1..12: $value") }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let days: i64 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 0,
+    }
+    if day < 1 || day > days { fail error("date: day outside the month: $value") }
+}

@@ -1,0 +1,401 @@
+namespace talkmaster
+
+@derive(Copy, Eq)
+pub enum Kind { Silent, Apple, OpenRouter, OpenAi, Gemini, ElevenLabs, OpenAiCompatible }
+
+pub const KIND_NAMES: str = "silent, apple, openrouter, openai, gemini, elevenlabs, openai-compatible"
+
+pub fn kind_parse(name: str) -> Option<Kind> {
+    match name {
+        "silent" => .Some(.Silent),
+        "apple" => .Some(.Apple),
+        "openrouter" => .Some(.OpenRouter),
+        "openai" => .Some(.OpenAi),
+        "gemini" => .Some(.Gemini),
+        "elevenlabs" => .Some(.ElevenLabs),
+        "openai-compatible" => .Some(.OpenAiCompatible),
+        _ => .None,
+    }
+}
+
+pub fn kind_as_str(k: Kind) -> str {
+    match k {
+        .Silent => "silent",
+        .Apple => "apple",
+        .OpenRouter => "openrouter",
+        .OpenAi => "openai",
+        .Gemini => "gemini",
+        .ElevenLabs => "elevenlabs",
+        .OpenAiCompatible => "openai-compatible",
+    }
+}
+
+pub fn kind_is_network(k: Kind) -> bool {
+    !(k is .Silent || k is .Apple)
+}
+
+pub fn kind_requires_key(k: Kind) -> bool {
+    k is .OpenRouter || k is .OpenAi || k is .Gemini || k is .ElevenLabs
+}
+
+fn kind_key_env(k: Kind) -> Vec<str> {
+    match k {
+        .Silent | .Apple => [],
+        .OpenRouter => ["OPENROUTER_API_KEY", "TALKMASTER_TTS_API_KEY"],
+        .OpenAi => ["OPENAI_API_KEY", "TALKMASTER_TTS_API_KEY"],
+        .Gemini => ["GEMINI_API_KEY", "GOOGLE_API_KEY", "TALKMASTER_TTS_API_KEY"],
+        .ElevenLabs => ["ELEVENLABS_API_KEY", "TALKMASTER_TTS_API_KEY"],
+        .OpenAiCompatible => ["TALKMASTER_TTS_API_KEY"],
+    }
+}
+
+fn kind_base_env(k: Kind) -> Vec<str> {
+    match k {
+        .Silent | .Apple => [],
+        .OpenRouter => ["OPENROUTER_BASE_URL", "TALKMASTER_TTS_ENDPOINT"],
+        .OpenAi => ["OPENAI_BASE_URL", "TALKMASTER_TTS_ENDPOINT"],
+        .Gemini => ["GEMINI_BASE_URL"],
+        .ElevenLabs => ["ELEVENLABS_BASE_URL"],
+        .OpenAiCompatible => ["TALKMASTER_TTS_ENDPOINT"],
+    }
+}
+
+fn kind_default_base(k: Kind) -> Option<str> {
+    match k {
+        .Silent | .Apple => .Some(""),
+        .OpenRouter => .Some("https://openrouter.ai/api/v1"),
+        .OpenAi => .Some("https://api.openai.com/v1"),
+        .Gemini => .Some("https://generativelanguage.googleapis.com/v1beta"),
+        .ElevenLabs => .Some("https://api.elevenlabs.io/v1"),
+        .OpenAiCompatible => .None,
+    }
+}
+
+fn kind_auth_header(k: Kind) -> str {
+    match k {
+        .Gemini => "x-goog-api-key",
+        .ElevenLabs => "xi-api-key",
+        _ => "Authorization",
+    }
+}
+
+pub enum ApiKey {
+    None,
+    Env(Vec<str>),
+    Literal(str),
+}
+
+pub struct Backend {
+    pub kind: Kind
+    pub name: str
+    pub base_url: str
+    pub key: ApiKey,
+}
+
+pub struct ProviderEntry {
+    pub name: str
+    pub kind: Kind
+    pub base_url: Option<str>
+    pub key: Option<ApiKey>,
+}
+
+pub struct Providers {
+    pub entries: Vec<ProviderEntry>,
+}
+
+pub fn providers_default() -> Providers {
+    Providers { entries: [] }
+}
+
+pub fn env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+pub fn env_present(name: str) -> bool needs { std.sys.Env } {
+    std.sys.Env.var(name) is .Some(_)
+}
+
+/// Replace `${VAR}` with the variable's value; unset is an error at point of use.
+pub fn expand_env(text: str) -> str needs { std.sys.Env } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == '$' && b[i + 1] == '{' {
+            let start = i + 2
+            let end = start
+            while end < b.len() && b[end] != '}' { end += 1 }
+            if end >= b.len() { fail error("unexpected $${ in $text") }
+            let name = text[start..end].clone()
+            let Some(v) = env_opt(name) else { fail error("$name is not set") }
+            out.push_str(v)
+            i = end + 1
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn normalize_base(url: str) -> str {
+    let base = url.trim().clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base.ends_with("/audio/speech") {
+        base = base[0..base.len() - "/audio/speech".len()].clone()
+        while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    }
+    base.clone()
+}
+
+pub fn providers_from_toml(text: str) -> Providers needs { std.sys.Env } fails { Error } {
+    let root = toml.parse(text) catch { _ => fail error("invalid TOML") }
+    let entries: Vec<ProviderEntry> = Vec.new()
+    match root {
+        .Table { entries: top } => {
+            for e in move top {
+                if e.key != "providers" {
+                    fail error("unknown field: ${e.key}")
+                }
+                match e.value {
+                    .Table { entries: provs } => {
+                        for p in move provs {
+                            let name = p.key.clone()
+                            let pv = p.value
+                            match pv {
+                                .Table { entries: fields } => {
+                                    let kind_text: Option<str> = .None
+                                    let base_raw: Option<str> = .None
+                                    let api_key: Option<str> = .None
+                                    let api_key_env: Option<str> = .None
+                                    for f in move fields {
+                                        if f.key == "kind" {
+                                            match f.value {
+                                                .Str { v } => kind_text = .Some(v),
+                                                _ => fail error("$name: kind must be a string"),
+                                            }
+                                        } else if f.key == "base_url" {
+                                            match f.value {
+                                                .Str { v } => base_raw = .Some(v),
+                                                _ => fail error("$name: base_url must be a string"),
+                                            }
+                                        } else if f.key == "api_key" {
+                                            match f.value {
+                                                .Str { v } => api_key = .Some(v),
+                                                _ => fail error("$name: api_key must be a string"),
+                                            }
+                                        } else if f.key == "api_key_env" {
+                                            match f.value {
+                                                .Str { v } => api_key_env = .Some(v),
+                                                _ => fail error("$name: api_key_env must be a string"),
+                                            }
+                                        } else {
+                                            fail error("$name: unknown field: ${f.key}")
+                                        }
+                                    }
+                                    let Some(kt) = kind_text else { fail error("$name: missing field kind") }
+                                    let Some(kind) = kind_parse(kt) else {
+                                        fail error("unknown kind for $name: $kt; valid kinds are $KIND_NAMES")
+                                    }
+                                    if api_key is .Some(_) && api_key_env is .Some(_) {
+                                        fail error("$name: api_key and api_key_env are mutually exclusive")
+                                    }
+                                    let base_url: Option<str> = match base_raw {
+                                        .Some(base) => .Some(normalize_base(expand_env(base)?)),
+                                        .None => .None,
+                                    }
+                                    let key: Option<ApiKey> = match (api_key, api_key_env) {
+                                        (.Some(k), _) => .Some(.Literal(k)),
+                                        (.None, .Some(v)) => .Some(.Env([expand_env(v)?])),
+                                        (.None, .None) => .None,
+                                    }
+                                    entries.push(ProviderEntry { name, kind, base_url, key })
+                                },
+                                _ => fail error("$name: provider entry must be a table"),
+                            }
+                        }
+                    },
+                    _ => fail error("providers must be a table"),
+                }
+            }
+        },
+        _ => fail error("configuration must be a table"),
+    }
+    Providers { entries }
+}
+
+/// Explicit path, else TALKMASTER_CONFIG, else <root>/talkmaster.toml (optional).
+pub fn providers_load(root: str, explicit: Option<str>) -> Providers needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let path: str = ""
+    let required: bool = false
+    match explicit {
+        .Some(p) => { path = p.clone(); required = true }
+        .None => match env_opt("TALKMASTER_CONFIG") {
+            .Some(p) => { path = p.clone(); required = true }
+            .None => { path = std.path.join(root, "talkmaster.toml"); required = false }
+        },
+    }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound && !required { return Providers { entries: [] } }
+            fail error("configuration $path: cannot read file")
+        },
+        std.Malformed { .. } => fail error("configuration $path: not valid UTF-8"),
+    }
+    parse_provider_config(path, text)?
+}
+
+fn parse_provider_config(path: str, text: str) -> Providers needs { std.sys.Env } fails { Error } {
+    let p = providers_from_toml(text) catch {
+        Error { message } => fail error("configuration $path: $message"),
+    }
+    p
+}
+
+pub fn providers_kind(providers: Providers, name: str) -> Option<Kind> {
+    for e in providers.entries {
+        if e.name == name { return .Some(e.kind) }
+    }
+    kind_parse(name)
+}
+
+fn default_key(kind: Kind) -> ApiKey {
+    match kind {
+        .Silent | .Apple => .None,
+        _ => .Env(kind_key_env(kind)),
+    }
+}
+
+fn base_for(kind: Kind, name: str) -> str needs { std.sys.Env } fails { Error } {
+    if kind is .Silent || kind is .Apple { return "" }
+    for candidate in kind_base_env(kind) {
+        match env_opt(candidate) {
+            .Some(base) => return normalize_base(base),
+            .None => {}
+        }
+    }
+    match kind_default_base(kind) {
+        .Some(base) => base,
+        .None => fail error("$name is missing base_url; set TALKMASTER_TTS_ENDPOINT or add an entry to talkmaster.toml"),
+    }
+}
+
+pub fn providers_resolve(providers: Providers, name: str) -> Backend needs { std.sys.Env } fails { Error } {
+    for e in providers.entries {
+        if e.name == name {
+            let base_url: str = if e.kind is .Apple { "" } else {
+                match e.base_url {
+                    .Some(base) => base.clone(),
+                    .None => base_for(e.kind, name)?,
+                }
+            }
+            let key: ApiKey = match e.key {
+                .Some(k) => k.clone(),
+                .None => default_key(e.kind),
+            }
+            return Backend { kind: e.kind, name: name.clone(), base_url, key }
+        }
+    }
+    if kind_parse(name) is .Some(kind) {
+        return Backend { kind, name: name.clone(), base_url: base_for(kind, name)?, key: default_key(kind) }
+    }
+    fail error("unknown TTS provider: $name (entries come from talkmaster.toml or --config)")
+}
+
+pub fn backend_endpoint(backend: Backend, model: str) -> str {
+    match backend.kind {
+        .Silent | .Apple => "",
+        .Gemini => "${backend.base_url}/models/${model}:generateContent",
+        _ => "${backend.base_url}/audio/speech",
+    }
+}
+
+pub fn key_describe(key: ApiKey) -> str {
+    match key {
+        .None => "API key",
+        .Env(names) => std.text.join(names, " or "),
+        .Literal(_) => "from talkmaster.toml",
+    }
+}
+
+pub fn api_key_get(key: ApiKey) -> Option<str> needs { std.sys.Env } fails { Error } {
+    match key {
+        .None => .None,
+        .Env(names) => {
+            for n in names {
+                match env_opt(n) {
+                    .Some(v) => return .Some(v),
+                    .None => {}
+                }
+            }
+            .None
+        },
+        .Literal(text) => .Some(expand_env(text)?),
+    }
+}
+
+pub fn backend_auth_header(backend: Backend) -> Option<(str, str)> needs { std.sys.Env } fails { Error } {
+    let raw = api_key_get(backend.key)?
+    let key: Option<str> = match raw {
+        .Some(k) => if k.trim().len() > 0 { .Some(k) } else { .None },
+        .None => .None,
+    }
+    let Some(k) = key else {
+        if kind_requires_key(backend.kind) {
+            fail error("${key_describe(backend.key)} is not set (provider ${backend.name})")
+        }
+        return .None
+    }
+    let value = if backend.kind is .Gemini || backend.kind is .ElevenLabs { k } else { "Bearer $k" }
+    .Some((kind_auth_header(backend.kind), value))
+}
+
+fn lang_directive(lang: str) -> Option<str> {
+    let primary: str = ""
+    let b: [u8] = lang
+    let i: u64 = 0
+    while i < b.len() && b[i] != '-' && b[i] != '_' {
+        let c = b[i]
+        if c >= 128 { return .None }
+        if c >= 'A' && c <= 'Z' { primary.push_byte(c + 32) } else { primary.push_byte(c) }
+        i += 1
+    }
+    match primary {
+        "de" => .Some("Sprich Deutsch."),
+        "en" => .Some("Speak English."),
+        "fr" => .Some("Parle français."),
+        "es" => .Some("Habla español."),
+        "it" => .Some("Parla italiano."),
+        "nl" => .Some("Spreek Nederlands."),
+        "pt" => .Some("Fala português."),
+        "pl" => .Some("Mów po polsku."),
+        "tr" => .Some("Türkçe konuş."),
+        "ru" => .Some("Говори по-русски."),
+        _ => .None,
+    }
+}
+
+pub fn language_instructions(style: Option<str>, lang: str) -> Option<str> {
+    let st: Option<str> = match style {
+        .Some(s) => {
+            let t = s.trim()
+            if t.len() > 0 { .Some(t.clone()) } else { .None }
+        },
+        .None => .None,
+    }
+    let d = lang_directive(lang)
+    match (st, d) {
+        (.Some(s), .Some(dir)) => .Some("$s $dir"),
+        (.Some(s), .None) => .Some(s),
+        (.None, .Some(dir)) => .Some(dir),
+        (.None, .None) => .None,
+    }
+}
+
+pub fn primary_language(lang: str) -> Option<str> {
+    let b: [u8] = lang
+    let end: u64 = 0
+    while end < b.len() && b[end] != '-' && b[end] != '_' { end += 1 }
+    if end == 0 { return .None }
+    .Some(lang[0..end].clone())
+}

@@ -1,0 +1,552 @@
+namespace talkmaster
+
+pub struct TtfFont {
+    pub data: Vec<u8>
+    pub units_per_em: u16
+    pub ascender: i16
+    pub num_glyphs: u16
+    pub num_h_metrics: u16
+    pub long_loca: bool
+    pub hmtx: u64
+    pub loca: u64
+    pub glyf: u64
+    pub cmap: u64
+    pub cmap_format: u16,
+}
+
+fn fu16(d: Vec<u8>, off: u64) -> u16 {
+    if off + 2 > d.len() { return 0 }
+    (d[off].to_u16() << 8) | d[off + 1].to_u16()
+}
+
+fn fi16(d: Vec<u8>, off: u64) -> i16 {
+    fu16(d, off).to_i16()
+}
+
+fn fu32(d: Vec<u8>, off: u64) -> u32 {
+    if off + 4 > d.len() { return 0 }
+    (d[off].to_u32() << 24) | (d[off + 1].to_u32() << 16) | (d[off + 2].to_u32() << 8) | d[off + 3].to_u32()
+}
+
+fn table_offset(d: Vec<u8>, tag: str) -> u64 {
+    let num = fu16(d, 4)
+    let tb: [u8] = tag
+    for i in 0..num.to_u64() {
+        let rec = 12 + i * 16
+        let same = true
+        for j in 0..4u64 {
+            if d[rec + j] != tb[j] { same = false }
+        }
+        if same { return fu32(d, rec + 8).to_u64() }
+    }
+    0
+}
+
+fn choose_cmap(d: Vec<u8>, cmap_off: u64) -> (u64, u16) {
+    let num = fu16(d, cmap_off + 2)
+    let best: u64 = 0
+    let best_fmt: u16 = 0
+    let best_rank: u32 = 0
+    for i in 0..num.to_u64() {
+        let rec = cmap_off + 4 + i * 8
+        let platform = fu16(d, rec)
+        let encoding = fu16(d, rec + 2)
+        let sub = cmap_off + fu32(d, rec + 4).to_u64()
+        let fmt = fu16(d, sub)
+        let rank: u32 = 0
+        if fmt == 12 && (platform == 3 || platform == 0) && (encoding == 10 || platform == 0) { rank = 4 }
+        else if fmt == 4 && platform == 3 && encoding == 1 { rank = 3 }
+        else if fmt == 4 && platform == 0 { rank = 2 }
+        else if fmt == 12 { rank = 1 }
+        if rank > best_rank {
+            best_rank = rank
+            best = sub
+            best_fmt = fmt
+        }
+    }
+    (best, best_fmt)
+}
+
+pub fn ttf_load(path: str) -> TtfFont needs { std.sys.Fs } fails { Error } {
+    let data = read_bytes_file(path) catch {
+        _ => fail error("card: font is not readable: $path"),
+    }
+    if data.len() < 12 { fail error("card: font is not readable: $path") }
+    let head = table_offset(data, "head")
+    let hhea = table_offset(data, "hhea")
+    let maxp = table_offset(data, "maxp")
+    let hmtx = table_offset(data, "hmtx")
+    let cmap_off = table_offset(data, "cmap")
+    let loca = table_offset(data, "loca")
+    let glyf = table_offset(data, "glyf")
+    if head == 0 || hhea == 0 || maxp == 0 || hmtx == 0 || cmap_off == 0 || loca == 0 || glyf == 0 {
+        fail error("card: font is not readable: $path")
+    }
+    let units_per_em = fu16(data, head + 18)
+    if units_per_em == 0 { fail error("card: font is not readable: $path") }
+    let long_loca = fi16(data, head + 50) != 0
+    let cm = choose_cmap(data, cmap_off)
+    TtfFont {
+        units_per_em,
+        ascender: fi16(data, hhea + 4),
+        num_glyphs: fu16(data, maxp + 4),
+        num_h_metrics: fu16(data, hhea + 34),
+        long_loca, hmtx, loca, glyf,
+        cmap: cm.0, cmap_format: cm.1,
+        data,
+    }
+}
+
+pub fn ttf_glyph_index(font: TtfFont, cp: u32) -> u16 {
+    let d = font.data
+    if font.cmap_format == 12 {
+        let sub = font.cmap
+        if sub == 0 { return 0 }
+        let n = fu32(d, sub + 12).to_u64()
+        for i in 0..n {
+            let g = sub + 16 + i * 12
+            let start = fu32(d, g)
+            let end = fu32(d, g + 4)
+            if cp >= start && cp <= end {
+                return (fu32(d, g + 8) + (cp - start)).to_u16()
+            }
+        }
+        return 0
+    }
+    if font.cmap_format == 4 {
+        let sub = font.cmap
+        if sub == 0 { return 0 }
+        let seg_x2 = fu16(d, sub + 6).to_u64()
+        let seg = seg_x2 / 2
+        let end_codes = sub + 14
+        let start_codes = end_codes + seg_x2 + 2
+        let deltas = start_codes + seg_x2
+        let range_offsets = deltas + seg_x2
+        for i in 0..seg {
+            let end = fu16(d, end_codes + i * 2).to_u32()
+            if cp <= end {
+                let start = fu16(d, start_codes + i * 2).to_u32()
+                if cp < start { return 0 }
+                let delta = fu16(d, deltas + i * 2).to_u32()
+                let ro_pos = range_offsets + i * 2
+                let ro = fu16(d, ro_pos).to_u64()
+                if ro == 0 {
+                    return ((cp + delta) & 0xffff).to_u16()
+                }
+                let glyph_pos = ro_pos + ro + (cp - start).to_u64() * 2
+                let g = fu16(d, glyph_pos).to_u32()
+                if g == 0 { return 0 }
+                return ((g + delta) & 0xffff).to_u16()
+            }
+        }
+        return 0
+    }
+    0
+}
+
+pub fn ttf_advance(font: TtfFont, gid: u16) -> f64 {
+    if font.num_h_metrics == 0 { return 0.0 }
+    let idx = gid
+    if idx >= font.num_h_metrics { idx = font.num_h_metrics - 1 }
+    fu16(font.data, font.hmtx + idx.to_u64() * 4).to_f64()
+}
+
+pub fn ttf_text_width(font: TtfFont, text: str, size: f64) -> f64 {
+    let s = size / font.units_per_em.to_f64()
+    let total: f64 = 0.0
+    for c in text.chars() {
+        let cp: u32 = c
+        let gid = ttf_glyph_index(font, cp)
+        total += ttf_advance(font, gid) * s
+    }
+    total
+}
+
+pub fn ttf_ascent(font: TtfFont, size: f64) -> f64 {
+    font.ascender.to_f64() * size / font.units_per_em.to_f64()
+}
+
+struct RawPoint { x: f64, y: f64, on: bool }
+
+struct RawOutline {
+    contours: Vec<Vec<RawPoint>>
+    xmin: f64
+    ymin: f64
+    xmax: f64
+    ymax: f64,
+}
+
+fn outline_empty() -> RawOutline {
+    RawOutline { contours: [], xmin: 0.0, ymin: 0.0, xmax: 0.0, ymax: 0.0 }
+}
+
+fn compute_bounds(move contours: Vec<Vec<RawPoint>>) -> RawOutline {
+    let first = true
+    let xmin: f64 = 0.0
+    let xmax: f64 = 0.0
+    let ymin: f64 = 0.0
+    let ymax: f64 = 0.0
+    for c in contours {
+        for p in c {
+            if first {
+                xmin = p.x; xmax = p.x; ymin = p.y; ymax = p.y; first = false
+            } else {
+                if p.x < xmin { xmin = p.x }
+                if p.x > xmax { xmax = p.x }
+                if p.y < ymin { ymin = p.y }
+                if p.y > ymax { ymax = p.y }
+            }
+        }
+    }
+    RawOutline { contours, xmin, ymin, xmax, ymax }
+}
+
+fn glyph_contours(font: TtfFont, gid: u16, depth: u64) -> RawOutline {
+    if depth > 8 || gid >= font.num_glyphs { return outline_empty() }
+    let d = font.data
+    let start_off: u64 = 0
+    let end_off: u64 = 0
+    if font.long_loca {
+        start_off = fu32(d, font.loca + gid.to_u64() * 4).to_u64()
+        end_off = fu32(d, font.loca + (gid.to_u64() + 1) * 4).to_u64()
+    } else {
+        start_off = fu16(d, font.loca + gid.to_u64() * 2).to_u64() * 2
+        end_off = fu16(d, font.loca + (gid.to_u64() + 1) * 2).to_u64() * 2
+    }
+    if end_off <= start_off { return outline_empty() }
+    let base = font.glyf + start_off
+    if base + 10 > d.len() { return outline_empty() }
+    let ncont = fi16(d, base).to_i64()
+    if ncont >= 0 {
+        let nc = ncont.to_u64()
+        if nc == 0 { return outline_empty() }
+        let end_pts = base + 10
+        let npts: u64 = 0
+        for i in 0..nc {
+            npts = fu16(d, end_pts + i * 2).to_u64() + 1
+        }
+        if npts == 0 || npts > 10000 { return outline_empty() }
+        let ins_pos = end_pts + nc * 2
+        let ins_len = fu16(d, ins_pos).to_u64()
+        let pos = ins_pos + 2 + ins_len
+        let flags: Vec<u8> = Vec.new()
+        while flags.len() < npts && pos < d.len() {
+            let f = d[pos]
+            pos += 1
+            flags.push(f)
+            if (f & 0x08) != 0 && pos < d.len() {
+                let rep = d[pos].to_u64()
+                pos += 1
+                for _ in 0..rep {
+                    if flags.len() < npts { flags.push(f) }
+                }
+            }
+        }
+        if flags.len() < npts { return outline_empty() }
+        let xs: Vec<f64> = Vec.new()
+        let ys: Vec<f64> = Vec.new()
+        let curx: i64 = 0
+        for i in 0..npts {
+            let f = flags[i]
+            if (f & 0x02) != 0 {
+                if pos >= d.len() { return outline_empty() }
+                let dx = d[pos].to_i64()
+                pos += 1
+                if (f & 0x10) == 0 { dx = -dx }
+                curx += dx
+            } else if (f & 0x10) == 0 {
+                if pos + 2 > d.len() { return outline_empty() }
+                curx += fi16(d, pos).to_i64()
+                pos += 2
+            }
+            xs.push(curx.to_f64())
+        }
+        let cury: i64 = 0
+        for i in 0..npts {
+            let f = flags[i]
+            if (f & 0x04) != 0 {
+                if pos >= d.len() { return outline_empty() }
+                let dy = d[pos].to_i64()
+                pos += 1
+                if (f & 0x20) == 0 { dy = -dy }
+                cury += dy
+            } else if (f & 0x20) == 0 {
+                if pos + 2 > d.len() { return outline_empty() }
+                cury += fi16(d, pos).to_i64()
+                pos += 2
+            }
+            ys.push(cury.to_f64())
+        }
+        let contours: Vec<Vec<RawPoint>> = Vec.new()
+        let start_i: u64 = 0
+        for ci in 0..nc {
+            let endp = fu16(d, end_pts + ci * 2).to_u64()
+            let contour: Vec<RawPoint> = Vec.new()
+            for i in start_i..=endp {
+                if i >= npts { break }
+                let on = (flags[i] & 1) != 0
+                contour.push(RawPoint { x: xs[i], y: ys[i], on })
+            }
+            contours.push(contour)
+            start_i = endp + 1
+        }
+        return compute_bounds(contours)
+    }
+    // Composite glyph.
+    let contours: Vec<Vec<RawPoint>> = Vec.new()
+    let pos = base + 10
+    let guard: u64 = 0
+    loop {
+        guard += 1
+        if guard > 64 || pos + 4 > d.len() { break }
+        let flags = fu16(d, pos)
+        let comp_gid = fu16(d, pos + 2)
+        pos += 4
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        if (flags & 1) != 0 {
+            if (flags & 2) != 0 && pos + 4 <= d.len() {
+                dx = fi16(d, pos).to_f64()
+                dy = fi16(d, pos + 2).to_f64()
+            }
+            pos += 4
+        } else {
+            if (flags & 2) != 0 && pos + 2 <= d.len() {
+                dx = d[pos].to_i8().to_f64()
+                dy = d[pos + 1].to_i8().to_f64()
+            }
+            pos += 2
+        }
+        let a: f64 = 1.0
+        let b: f64 = 0.0
+        let c: f64 = 0.0
+        let dd: f64 = 1.0
+        if (flags & 8) != 0 {
+            if pos + 2 > d.len() { break }
+            let sc = fi16(d, pos).to_f64() / 16384.0
+            a = sc; dd = sc
+            pos += 2
+        } else if (flags & 0x40) != 0 {
+            if pos + 4 > d.len() { break }
+            a = fi16(d, pos).to_f64() / 16384.0
+            dd = fi16(d, pos + 2).to_f64() / 16384.0
+            pos += 4
+        } else if (flags & 0x80) != 0 {
+            if pos + 8 > d.len() { break }
+            a = fi16(d, pos).to_f64() / 16384.0
+            c = fi16(d, pos + 2).to_f64() / 16384.0
+            b = fi16(d, pos + 4).to_f64() / 16384.0
+            dd = fi16(d, pos + 6).to_f64() / 16384.0
+            pos += 8
+        }
+        let comp = glyph_contours(font, comp_gid, depth + 1)
+        for contour in comp.contours {
+            let tc: Vec<RawPoint> = Vec.new()
+            for p in contour {
+                tc.push(RawPoint {
+                    x: a * p.x + c * p.y + dx,
+                    y: b * p.x + dd * p.y + dy,
+                    on: p.on,
+                })
+            }
+            contours.push(tc)
+        }
+        if (flags & 0x20) == 0 { break }
+    }
+    if contours.len() == 0 { return outline_empty() }
+    compute_bounds(contours)
+}
+
+struct RasterEdge { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+pub struct GlyphBitmap {
+    pub width: u32
+    pub height: u32
+    pub left: i64
+    pub top: i64
+    pub alpha: Vec<u8>,
+}
+
+fn push_edge(mut edges: Vec<RasterEdge>, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if y0 == y1 && x0 == x1 { return }
+    if y0 == y1 { return } // horizontal edges do not cross scanlines
+    edges.push(RasterEdge { x0, y0, x1, y1 })
+}
+
+fn push_quad(mut edges: Vec<RasterEdge>, x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64) {
+    let steps: u64 = 8
+    let px = x0
+    let py = y0
+    for s in 1..=steps {
+        let t = s.to_f64() / steps.to_f64()
+        let om = 1.0 - t
+        let x = om * om * x0 + 2.0 * om * t * cx + t * t * x1
+        let y = om * om * y0 + 2.0 * om * t * cy + t * t * y1
+        push_edge(mut edges, px, py, x, y)
+        px = x
+        py = y
+    }
+}
+
+fn flatten_contour(pts: Vec<RawPoint>, s: f64, left: f64, top: f64, mut edges: Vec<RasterEdge>) {
+    let n = pts.len()
+    if n < 2 { return }
+    let start_idx: Option<u64> = .None
+    for i in 0..n {
+        if pts[i].on { start_idx = .Some(i); break }
+    }
+    let seq: Vec<RawPoint> = Vec.new()
+    match start_idx {
+        .Some(si) => {
+            for j in 0..n {
+                let p = pts[(si + j) % n]
+                seq.push(RawPoint { x: p.x, y: p.y, on: p.on })
+            }
+        },
+        .None => {
+            let first = pts[0]
+            let last = pts[n - 1]
+            seq.push(RawPoint { x: (first.x + last.x) * 0.5, y: (first.y + last.y) * 0.5, on: true })
+            for j in 0..n {
+                let p = pts[j]
+                seq.push(RawPoint { x: p.x, y: p.y, on: p.on })
+            }
+        }
+    }
+    let total = seq.len()
+    let cur = seq[0]
+    let i: u64 = 1
+    while i <= total {
+        let next = seq[i % total]
+        if next.on {
+            let x0 = cur.x * s - left
+            let y0 = top - cur.y * s
+            let x1 = next.x * s - left
+            let y1 = top - next.y * s
+            push_edge(mut edges, x0, y0, x1, y1)
+            cur = next
+            i += 1
+        } else {
+            let ctrl = next
+            let after = seq[(i + 1) % total]
+            let cx = ctrl.x * s - left
+            let cy = top - ctrl.y * s
+            let x0 = cur.x * s - left
+            let y0 = top - cur.y * s
+            if after.on {
+                let x1 = after.x * s - left
+                let y1 = top - after.y * s
+                push_quad(mut edges, x0, y0, cx, cy, x1, y1)
+                cur = after
+                i += 2
+            } else {
+                let ex = (ctrl.x + after.x) * 0.5
+                let ey = (ctrl.y + after.y) * 0.5
+                let x1 = ex * s - left
+                let y1 = top - ey * s
+                push_quad(mut edges, x0, y0, cx, cy, x1, y1)
+                cur = RawPoint { x: ex, y: ey, on: true }
+                i += 1
+            }
+        }
+    }
+}
+
+fn round_f64(v: f64) -> i64 {
+    v.round().to_i64()
+}
+
+pub fn ttf_rasterize(font: TtfFont, cp: u32, size: f64) -> GlyphBitmap {
+    let empty = GlyphBitmap { width: 0, height: 0, left: 0, top: 0, alpha: [] }
+    let gid = ttf_glyph_index(font, cp)
+    let outline = glyph_contours(font, gid, 0)
+    if outline.contours.len() == 0 { return empty }
+    let s = size / font.units_per_em.to_f64()
+    let left = (outline.xmin * s).floor()
+    let right = (outline.xmax * s).ceil()
+    let top = (outline.ymax * s).ceil()
+    let bottom = (outline.ymin * s).floor()
+    let wf = right - left
+    let hf = top - bottom
+    if wf <= 0.0 || hf <= 0.0 { return empty }
+    let wi = wf.to_i64()
+    let hi = hf.to_i64()
+    if wi <= 0 || hi <= 0 || wi > 4000 || hi > 4000 { return empty }
+    let wu = wi.to_u64()
+    let hu = hi.to_u64()
+    let edges: Vec<RasterEdge> = Vec.new()
+    for contour in outline.contours {
+        flatten_contour(contour, s, left, top, mut edges)
+    }
+    if edges.len() == 0 { return empty }
+    let cov: Vec<f64> = Vec.new()
+    for _ in 0..(wu * hu) { cov.push(0.0) }
+    let subs: u64 = 4
+    for row in 0..hu {
+        for sub in 0..subs {
+            let sy = row.to_f64() + (sub.to_f64() + 0.5) / subs.to_f64()
+            let xs: Vec<f64> = Vec.new()
+            let dirs: Vec<i32> = Vec.new()
+            for e in edges {
+                let a = e.y0
+                let b = e.y1
+                if (a <= sy && b > sy) || (b <= sy && a > sy) {
+                    let x = e.x0 + (sy - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0)
+                    let dir: i32 = if e.y1 > e.y0 { 1 } else { -1 }
+                    xs.push(x)
+                    dirs.push(dir)
+                }
+            }
+            // insertion sort crossings by x
+            let m = xs.len()
+            let i: u64 = 1
+            while i < m {
+                let kx = xs[i]
+                let kd = dirs[i]
+                let j = i
+                while j > 0 && xs[j - 1] > kx {
+                    xs[j] = xs[j - 1]
+                    dirs[j] = dirs[j - 1]
+                    j -= 1
+                }
+                xs[j] = kx
+                dirs[j] = kd
+                i += 1
+            }
+            let winding: i32 = 0
+            let span_start: f64 = 0.0
+            for c in 0..m {
+                let prev = winding
+                winding += dirs[c]
+                if prev == 0 && winding != 0 {
+                    span_start = xs[c]
+                } else if prev != 0 && winding == 0 {
+                    let s0 = span_start
+                    let s1 = xs[c]
+                    if s1 > s0 {
+                        let col0: u64 = 0
+                        if s0 > 0.0 { col0 = s0.floor().to_u64() }
+                        if col0 >= wu { continue }
+                        let col1 = if s1 > wu.to_f64() { wu } else { s1.ceil().to_u64() }
+                        if col1 > wu { col1 = wu }
+                        let base = row * wu
+                        for col in col0..col1 {
+                            let lo = fmax(s0, col.to_f64())
+                            let hi = fmin(s1, (col + 1).to_f64())
+                            let overlap = hi - lo
+                            if overlap > 0.0 {
+                                cov[base + col] += overlap / subs.to_f64()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let alpha: Vec<u8> = Vec.new()
+    for v in cov {
+        let c = clamp_f64(v, 0.0, 1.0)
+        alpha.push((c * 255.0).round().to_u8())
+    }
+    GlyphBitmap { width: wu.to_u32(), height: hu.to_u32(), left: round_f64(left), top: round_f64(top), alpha }
+}

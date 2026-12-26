@@ -1,0 +1,460 @@
+namespace talkmaster
+
+pub const TTS_RATE: u32 = 24000
+pub const USER_AGENT: str = "talkmaster.org (0.2.0)"
+
+pub struct Wording {
+    pub subject: str,
+    pub empty: str,
+}
+
+pub fn wording_speech() -> Wording {
+    Wording { subject: "Speech synthesis", empty: "audio" }
+}
+
+pub fn wording_image() -> Wording {
+    Wording { subject: "Image generation", empty: "image" }
+}
+
+pub fn describe_error(status: u16, body: Vec<u8>) -> str {
+    let doc_result: Result<std.json.Doc, std.json.Bad> = try { std.json.Doc.parse_bytes(body)? }
+    match doc_result {
+        .Ok(doc) => {
+            let root = std.json.Doc.root(doc)
+            // /error/message
+            match root.get("error") {
+                .Some(e) => match e.get("message") {
+                    .Some(m) => match m.as_str() { .Some(s) => return "HTTP $status: $s", .None => {} },
+                    .None => {}
+                },
+                .None => {}
+            }
+            // /detail/message
+            match root.get("detail") {
+                .Some(d) => {
+                    match d.as_str() { .Some(s) => return "HTTP $status: $s", .None => {} }
+                    match d.get("message") {
+                        .Some(m) => match m.as_str() { .Some(s) => return "HTTP $status: $s", .None => {} },
+                        .None => {}
+                    }
+                    match d.at(0) {
+                        .Some(first) => match first.get("msg") {
+                            .Some(m) => match m.as_str() { .Some(s) => return "HTTP $status: $s", .None => {} },
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                },
+                .None => {}
+            }
+        },
+        .Err(_) => {}
+    }
+    "HTTP $status: ${std.text.from_utf8_lossy(body)}"
+}
+
+fn retryable(status: u16) -> bool {
+    status == 429 || (status >= 500 && status < 600)
+}
+
+fn pause_before(attempt: u64) needs { std.sys.Clock } {
+    if attempt < 2 {
+        std.time.sleep(std.time.millis(((attempt + 1) * 2).to_i64()))
+    }
+}
+
+fn build_request(url: str, auth: Option<(str, str)>, headers: Vec<(str, str)>, body: str, timeout_ms: u64) -> http.ClientRequest fails { Error } {
+    let connect_ms = std.num.min(timeout_ms, 10_000)
+    let headers_ms = std.num.min(timeout_ms, 30_000)
+    let idle_ms = std.num.min(timeout_ms, 30_000)
+    let req = try {
+        let base = http.ClientRequest.post(url)
+            .with_json_body(body)
+            .with_timeout(http.ClientTimeout { connect_ms, headers_ms, total_ms: timeout_ms, idle_ms })
+            .with_max_response_bytes(64 * 1024 * 1024)
+            .with_header("User-Agent", USER_AGENT)?
+        let with_auth = match auth {
+            .Some(pair) => base.with_header(pair.0, pair.1)?,
+            .None => base,
+        }
+        let r = with_auth
+        for h in headers {
+            r = r.with_header(h.0, h.1)?
+        }
+        r
+    } catch {
+        _ => fail error("invalid request header"),
+    }
+    req
+}
+
+/// POST JSON with retries for 429/5xx/transport failures, wording from the caller.
+pub fn send_json(url: str, auth: Option<(str, str)>, headers: Vec<(str, str)>, body: str, wording: Wording, timeout_ms: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+    let last: str = ""
+    for attempt in 0..3u64 {
+        let req = build_request(url, auth.clone(), headers.clone(), body.clone(), timeout_ms)?
+        let exchange: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req)? }
+        match exchange {
+            .Err(e) => {
+                last = http.ClientError.describe(e)
+                pause_before(attempt)
+            },
+            .Ok(resp) => {
+                let code = resp.status
+                if code >= 200 && code < 300 {
+                    if resp.body.len() == 0 { fail error("empty ${wording.empty} response") }
+                    return resp.body.clone()
+                }
+                last = describe_error(code, resp.body.clone())
+                if !retryable(code) { fail error(last) }
+                pause_before(attempt)
+            }
+        }
+    }
+    fail error("${wording.subject} failed: $last")
+}
+
+/// One request, no retry (image generation is billed and not idempotent).
+pub fn send_json_once(url: str, auth: Option<(str, str)>, headers: Vec<(str, str)>, body: str, wording: Wording, timeout_ms: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    let req = build_request(url, auth, headers, body, timeout_ms)?
+    let exchange: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req)? }
+    match exchange {
+        .Err(e) => fail error("${wording.subject} failed: transport error: ${http.ClientError.describe(e)}"),
+        .Ok(resp) => {
+            let code = resp.status
+            if code >= 200 && code < 300 {
+                if resp.body.len() == 0 { fail error("empty ${wording.empty} response") }
+                return resp.body.clone()
+            }
+            fail error("${wording.subject} failed: ${describe_error(code, resp.body.clone())}")
+        }
+    }
+}
+
+/// Decode a WAV/container response to raw 24 kHz mono s16le PCM via ffmpeg.
+pub fn to_mix_rate(wav: Vec<u8>, tmp_base: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let input = "${tmp_base}.in.wav"
+    let output = "${tmp_base}.out.pcm"
+    write_bytes_file(input, wav)?
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, input)
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "s16le")
+    std.sys.arg(mut cmd, "-ar")
+    std.sys.arg(mut cmd, "24000")
+    std.sys.arg(mut cmd, "-ac")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, output)
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail error("ffmpeg does not start") }
+    let _ = try_delete(input)
+    if !(out.status is .Code { code: 0 }) {
+        let _ = try_delete(output)
+        fail error("ffmpeg cannot read the WAV response")
+    }
+    let bytes = read_bytes_file(output) catch { _ => fail error("ffmpeg cannot read the WAV response") }
+    let _ = try_delete(output)
+    bytes
+}
+
+fn try_delete(path: str) -> () needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn needs_conversion(bytes: Vec<u8>) -> bool {
+    bytes.len() >= 4 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+}
+
+fn honors_instructions(kind: Kind, model: str) -> bool {
+    match kind {
+        .OpenAi => !(model == "tts-1" || model == "tts-1-hd"),
+        _ => true,
+    }
+}
+
+pub fn openai_body(kind: Kind, voice: Voice, text: str, style: Option<str>, lang: str) -> str {
+    let out: str = "{\"model\": \"${json_escape(voice.model)}\", \"input\": \"${json_escape(text)}\", \"voice\": \"${json_escape(voice.name)}\", \"response_format\": \"pcm\""
+    if honors_instructions(kind, voice.model) {
+        let instr = language_instructions(style, lang)
+        if instr is .Some(ins) {
+            let s = match instr { .Some(v) => v, .None => "" }
+            out.push(", \"instructions\": \"${json_escape(s)}\"")
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn openai_synthesize(backend: Backend, voice: Voice, text: str, style: Option<str>, lang: str, tmp_base: str) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let endpoint = backend_endpoint(backend.clone(), voice.model)
+    let body = openai_body(backend.kind, voice.clone(), text, style, lang)
+    let auth = backend_auth_header(backend)?
+    let bytes = send_json(endpoint, auth, [], body, wording_speech(), 120000)?
+    if needs_conversion(bytes.clone()) {
+        to_mix_rate(bytes, tmp_base)?
+    } else {
+        bytes
+    }
+}
+
+pub fn gemini_body(voice: Voice, text: str, style: Option<str>) -> str {
+    let st: Option<str> = match style {
+        .Some(s) => {
+            let t = s.trim()
+            if t.len() > 0 { .Some(t.clone()) } else { .None }
+        },
+        .None => .None,
+    }
+    let part = match st {
+        .Some(s) => "{\"text\": \"${json_escape(text)}\", \"speech_metadata\": {\"style\": \"${json_escape(s)}\"}}",
+        .None => "{\"text\": \"${json_escape(text)}\"}",
+    }
+    "{\"contents\": [{\"role\": \"user\", \"parts\": [$part]}], \"generationConfig\": {\"responseModalities\": [\"AUDIO\"], \"responseFormat\": {\"audio\": {\"mimeType\": \"AUDIO_WAV\", \"sampleRate\": 24000}}, \"speechConfig\": {\"voiceConfig\": {\"prebuiltVoiceConfig\": {\"voiceName\": \"${json_escape(voice.name)}\"}}}}}"
+}
+
+fn gemini_inline_audio(bytes: Vec<u8>) -> Option<str> fails { Error } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch { _ => fail error("Gemini response is not JSON") }
+    let root = std.json.Doc.root(doc)
+    let parts: Option<std.json.DocNode> = .None
+    match root.get("candidates") {
+        .Some(cands) => match cands.at(0) {
+            .Some(c0) => match c0.get("content") {
+                .Some(content) => parts = content.get("parts"),
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    let Some(ps) = parts else { return .None }
+    let it = ps.elems()
+    while it.next(ps) is .Some(part) {
+        match part.get("inlineData") {
+            .Some(inline) => match inline.get("data") {
+                .Some(d) => match d.as_str() {
+                    .Some(s) => return .Some(s),
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn gemini_synthesize(backend: Backend, voice: Voice, text: str, style: Option<str>, tmp_base: str) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let endpoint = backend_endpoint(backend.clone(), voice.model)
+    let body = gemini_body(voice.clone(), text, style)
+    let auth = backend_auth_header(backend)?
+    let bytes = send_json(endpoint, auth, [], body, wording_speech(), 120000)?
+    let data = gemini_inline_audio(bytes)?
+    let Some(encoded) = data else { fail error("Gemini response without audio") }
+    let pcm = std.enc.base64_decode_vec(encoded, .Standard) catch { _ => fail error("Gemini audio is not Base64") }
+    if pcm.len() == 0 { fail error("Gemini response without audio") }
+    if needs_conversion(pcm.clone()) {
+        to_mix_rate(pcm, tmp_base)?
+    } else {
+        pcm
+    }
+}
+
+fn encode_segment(value: str) -> str {
+    let out: str = ""
+    let b: [u8] = value
+    for i in 0..b.len() {
+        let c = b[i]
+        let unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if unreserved {
+            out.push(value[i..i + 1])
+        } else {
+            let hi = c / 16
+            let lo = c % 16
+            out.push("%")
+            out.push_byte(hex_upper(hi))
+            out.push_byte(hex_upper(lo))
+        }
+    }
+    out
+}
+
+fn hex_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+pub fn elevenlabs_url(base: str, voice_id: str) -> str {
+    let b = base.trim().clone()
+    while b.ends_with("/") { b = b[0..b.len() - 1].clone() }
+    "${b}/text-to-speech/${encode_segment(voice_id)}?output_format=pcm_24000"
+}
+
+pub fn elevenlabs_body(voice: Voice, text: str) -> str {
+    "{\"text\": \"${json_escape(text)}\", \"model_id\": \"${json_escape(voice.model)}\"}"
+}
+
+pub fn elevenlabs_synthesize(backend: Backend, voice: Voice, text: str, tmp_base: str) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let url = elevenlabs_url(backend.base_url, voice.name)
+    let body = elevenlabs_body(voice.clone(), text)
+    let auth = backend_auth_header(backend)?
+    let bytes = send_json(url, auth, [], body, wording_speech(), 120000)?
+    if needs_conversion(bytes.clone()) {
+        to_mix_rate(bytes, tmp_base)?
+    } else {
+        bytes
+    }
+}
+
+const PROMPT_VOICE_MODELS: [str; 1] = ["qwen/qwen-audio-3.1-tts-next"]
+
+pub fn describes_voice_in_input(model: str) -> bool {
+    for m in PROMPT_VOICE_MODELS { if m == model { return true } }
+    false
+}
+
+pub fn voice_prompt(text: str, voice: Voice, style: Option<str>) -> str {
+    let prompt = voice.name.trim().clone()
+    match style {
+        .Some(st) => {
+            let t = st.trim()
+            if t.len() > 0 {
+                prompt.push(", ")
+                prompt.push(t)
+            }
+        },
+        .None => {}
+    }
+    if !(prompt.ends_with(".") || prompt.ends_with("!") || prompt.ends_with("?")) {
+        prompt.push(".")
+    }
+    "${prompt} \"$text\""
+}
+
+pub fn openrouter_body(text: str, voice: Voice, style: Option<str>, lang: str) -> str {
+    let prompt_voice = describes_voice_in_input(voice.model)
+    if prompt_voice {
+        let input = voice_prompt(text, voice.clone(), style)
+        return "{\"model\": \"${json_escape(voice.model)}\", \"input\": \"${json_escape(input)}\", \"response_format\": \"wav\"}"
+    }
+    let out: str = "{\"model\": \"${json_escape(voice.model)}\", \"input\": \"${json_escape(text)}\", \"response_format\": \"pcm\", \"voice\": \"${json_escape(voice.name)}\""
+    let instr = language_instructions(style, lang)
+    if instr is .Some(ins) {
+        let s = match instr { .Some(v) => v, .None => "" }
+        out.push(", \"instructions\": \"${json_escape(s)}\"")
+    }
+    let primary = primary_language(lang)
+    if primary is .Some(p) {
+        let s = match primary { .Some(v) => v, .None => "" }
+        out.push(", \"language\": \"${json_escape(s)}\"")
+    }
+    out.push("}")
+    out
+}
+
+pub fn openrouter_headers() -> Vec<(str, str)> {
+    [("HTTP-Referer", "https://talkmaster.org"), ("X-OpenRouter-Title", USER_AGENT)]
+}
+
+pub fn openrouter_synthesize(backend: Backend, voice: Voice, text: str, style: Option<str>, lang: str, tmp_base: str) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let body = openrouter_body(text, voice.clone(), style, lang)
+    let prompt_voice = describes_voice_in_input(voice.model)
+    let endpoint = backend_endpoint(backend.clone(), voice.model)
+    let auth = backend_auth_header(backend)?
+    let bytes = send_json(endpoint, auth, openrouter_headers(), body, wording_speech(), 120000)?
+    if prompt_voice {
+        to_mix_rate(bytes, tmp_base)?
+    } else {
+        bytes
+    }
+}
+
+/// Synthesize through macOS `say`, returning raw 24 kHz mono s16le PCM.
+pub fn apple_synthesize(voice: Voice, text: str, cache_file: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if !(std.os.target() is .MacOs) { fail error("Apple speech synthesis is only available on macOS") }
+    let temp = "${cache_file}.say.wav"
+    let cmd = std.sys.command("say")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, voice.name)
+    std.sys.arg(mut cmd, "--file-format=WAVE")
+    std.sys.arg(mut cmd, "--data-format=LEI16@24000")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, temp)
+    std.sys.arg(mut cmd, text)
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail error("say does not start (Apple speech synthesis)") }
+    if !(out.status is .Code { code: 0 }) {
+        let _ = try_delete(temp)
+        fail error("say failed for voice ${voice.name}: ${out.stderr.trim()}")
+    }
+    let wav = read_bytes_file(temp) catch {
+        _ => fail error("say produced no audio for voice ${voice.name}"),
+    }
+    let _ = try_delete(temp)
+    if wav.len() == 0 { fail error("say produced no audio for voice ${voice.name}") }
+    let pcm = to_mix_rate(wav, "${cache_file}.apple")?
+    if pcm.len() == 0 { fail error("say produced no audio for voice ${voice.name}") }
+    pcm
+}
+
+fn is_locale(token: str) -> bool {
+    let und = token.find("_") catch { _ => return false }
+    let language = token[0..und]
+    let reg = token[und + 1..]
+    if language.len() < 2 || language.len() > 3 { return false }
+    let lb: [u8] = language
+    for i in 0..lb.len() {
+        let c = lb[i]
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false }
+    }
+    if reg.len() < 2 || reg.len() > 3 { return false }
+    let rb: [u8] = reg
+    for i in 0..rb.len() {
+        let c = rb[i]
+        if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+pub fn parse_say_voices(output: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in usplit_lines(output) {
+        let hash = line.find("#") catch { _ => std.u64.MAX }
+        let head: str = if hash != std.u64.MAX { line[0..hash].trim().clone() } else { line.trim().clone() }
+        if head.len() == 0 { continue }
+        let pos = head.rfind(" ") catch { _ => continue }
+        let name = head[0..pos].trim()
+        let locale = head[pos + 1..]
+        if is_locale(locale) && name.len() > 0 { out.push(name.clone()) }
+    }
+    out
+}
+
+pub fn check_installed(needed: Vec<str>, installed: Vec<str>) -> () fails { Error } {
+    let unknown: Vec<str> = Vec.new()
+    for name in needed {
+        let found = false
+        for inst in installed {
+            if inst == name { found = true }
+        }
+        if !found && !unknown.contains(name) { unknown.push(name.clone()) }
+    }
+    if unknown.len() == 0 { return () }
+    let names = std.text.join(unknown, ", ")
+    fail error("unknown Apple voice(s): $names — `say -v '?'` lists the installed voices")
+}
+
+pub fn ensure_voices(needed: Vec<str>) -> () needs { std.sys.Process } fails { Error } {
+    if needed.len() == 0 { return () }
+    if !(std.os.target() is .MacOs) { fail error("Apple speech synthesis is only available on macOS") }
+    let cmd = std.sys.command("say")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "?")
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail error("say does not start (Apple speech synthesis)") }
+    if !(out.status is .Code { code: 0 }) {
+        fail error("say -v '?' failed: ${out.stderr.trim()}")
+    }
+    let installed = parse_say_voices(out.stdout)
+    check_installed(needed, installed)?
+}

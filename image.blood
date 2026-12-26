@@ -1,0 +1,76 @@
+namespace talkmaster
+
+pub const CARD_SIZE: u32 = 1400
+pub const CARD_COLOR: str = "#80C460"
+pub const CARD_FOOTER: str = "Generated using PODML.org by Talkmaster.org [GPLv3]"
+
+pub fn format_duration(seconds: f64) -> str {
+    let total = round_u64(seconds.round())
+    let hours = total / 3600
+    let minutes = (total % 3600) / 60
+    let seconds = total % 60
+    if hours > 0 {
+        "$hours:${pad_u64(minutes, 2)}:${pad_u64(seconds, 2)}"
+    } else {
+        "$minutes:${pad_u64(seconds, 2)}"
+    }
+}
+
+pub fn image_key(parts: [str]) -> str {
+    let h = std.crypto.Sha256.new()
+    for p in parts {
+        std.crypto.Sha256.update(mut h, p)
+        std.crypto.Sha256.update(mut h, b"\x00")
+    }
+    let digest = std.crypto.Sha256.finish(mut h)
+    std.enc.hex_str(digest[0..8])
+}
+
+fn font_candidates() -> Vec<str> {
+    ["/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Verdana.ttf", "/System/Library/Fonts/SFNS.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "C:\\Windows\\Fonts\\arial.ttf"]
+}
+
+pub fn find_font() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    match std.sys.Env.var("TALKMASTER_CARD_FONT") {
+        .Some(value) => {
+            let v = value.trim()
+            if v.len() > 0 {
+                if v.ends_with(".ttc") || v.ends_with(".TTC") {
+                    fail error("card: TALKMASTER_CARD_FONT is a .ttc collection; a single .ttf is required: $v")
+                }
+                if is_regular_file(v) { return v.clone() }
+                fail error("card: TALKMASTER_CARD_FONT does not point to a file: $v")
+            }
+        },
+        .None => {}
+    }
+    for candidate in font_candidates() {
+        if is_regular_file(candidate) { return candidate.clone() }
+    }
+    fail error("card: no font found; point TALKMASTER_CARD_FONT at a .ttf file")
+}
+
+fn can_generate_image(kind: Kind) -> bool {
+    kind is .OpenAi || kind is .OpenAiCompatible || kind is .Gemini || kind is .OpenRouter
+}
+
+pub fn check_image_provider(providers: Providers, name: str) -> () fails { Error } {
+    match providers_kind(providers, name) {
+        .Some(kind) => {
+            if !can_generate_image(kind) {
+                fail error("provider $name (${kind_as_str(kind)}) cannot generate images; use openai, openai-compatible, gemini or openrouter")
+            }
+        },
+        .None => fail error("unknown artwork provider: $name (entries come from talkmaster.toml or --config)"),
+    }
+}
+
+pub fn model_label(show: Show) -> Option<str> {
+    match show.artwork_model {
+        .Some(m) => {
+            let t = m.trim()
+            if t.len() > 0 { .Some(t.clone()) } else { .None }
+        },
+        .None => .None,
+    }
+}

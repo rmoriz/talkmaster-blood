@@ -1,0 +1,755 @@
+namespace talkmaster
+
+pub fn duration_value(text: str) -> f64 fails { Error } {
+    let t = text.trim()
+    if t.len() == 0 { fail error("empty duration") }
+    if t.ends_with("ms") {
+        let num = t[0..t.len() - 2]
+        let v = std.num.parse_f64(num) catch { _ => fail error("invalid duration: $t") }
+        return v / 1000.0
+    }
+    if t.ends_with("s") {
+        let num = t[0..t.len() - 1]
+        let v = std.num.parse_f64(num) catch { _ => fail error("invalid duration: $t") }
+        return v
+    }
+    let v = std.num.parse_f64(t) catch { _ => fail error("invalid duration: $t") }
+    v
+}
+
+pub fn time_ref(value: str) -> TimeRef fails { Error } {
+    let v = value.trim()
+    let pos: u64 = std.u64.MAX
+    let first = v.find(".begin") catch { _ => std.u64.MAX }
+    if first != std.u64.MAX { pos = first }
+    if pos == std.u64.MAX {
+        let second = v.find(".end") catch { _ => std.u64.MAX }
+        if second != std.u64.MAX { pos = second }
+    }
+    if pos == std.u64.MAX {
+        return .Offset(duration_value(v)?)
+    }
+    let id = v[0..pos].clone()
+    if id.len() == 0 { fail error("time reference without an id: $v") }
+    let rest = v[pos + 1..]
+    let edge: Edge = .Begin
+    let tail: str = ""
+    if rest.starts_with("begin") {
+        edge = .Begin
+        tail = rest[5..]
+    } else if rest.starts_with("end") {
+        edge = .End
+        tail = rest[3..]
+    } else {
+        fail error("time reference without .begin/.end: $v")
+    }
+    let offset: f64 = if tail.len() == 0 {
+        0.0
+    } else if tail.starts_with("+") {
+        duration_value(tail[1..])?
+    } else if tail.starts_with("-") {
+        -duration_value(tail[1..])?
+    } else {
+        fail error("time offset without a sign: $v")
+    }
+    .Anchor { id, edge, offset }
+}
+
+fn forbid_attrs(tree: XTree, idx: u64, allowed: [str]) -> () fails { Error } {
+    let tname = tree.nodes[idx].name
+    for a in tree.nodes[idx].attrs {
+        if a.name == "xmlns" || a.name.starts_with("xmlns:") { continue }
+        let ok = false
+        for x in allowed {
+            if x == a.name { ok = true }
+        }
+        if !ok {
+            fail error("<$tname> does not know the attribute ${a.name}")
+        }
+    }
+}
+
+fn required_attr(tree: XTree, idx: u64, name: str) -> str fails { Error } {
+    match xattr(tree.nodes[idx], name) {
+        .Some(v) => v,
+        .None => fail error("<${tree.nodes[idx].name}> without attribute $name"),
+    }
+}
+
+fn number_attr(tree: XTree, idx: u64, name: str) -> Option<f64> fails { Error } {
+    match xattr(tree.nodes[idx], name) {
+        .None => .None,
+        .Some(value) => {
+            let v = std.num.parse_f64(value.trim()) catch {
+                _ => fail error("<${tree.nodes[idx].name}>/@$name is not a number: $value"),
+            }
+            .Some(v)
+        }
+    }
+}
+
+fn duration_attr(tree: XTree, idx: u64, name: str) -> Option<f64> fails { Error } {
+    match xattr(tree.nodes[idx], name) {
+        .None => .None,
+        .Some(value) => .Some(duration_value(value)?),
+    }
+}
+
+fn bool_attr(tree: XTree, idx: u64, name: str, default: bool) -> bool fails { Error } {
+    match xattr(tree.nodes[idx], name) {
+        .None => default,
+        .Some("true") => true,
+        .Some("false") => false,
+        .Some(other) => fail error("<${tree.nodes[idx].name}>/@$name is not a boolean: $other"),
+    }
+}
+
+fn mode_opt(value: Option<str>) -> Option<PrimingMode> fails { Error } {
+    match value {
+        .None => .None,
+        .Some("error") => .Some(.Error),
+        .Some("split") => .Some(.Split),
+        .Some("off") => .Some(.Off),
+        .Some(other) => fail error("unknown priming mode: $other"),
+    }
+}
+
+pub fn parse_episode(source: str) -> Episode fails { Error } {
+    let tree = parse_xml(source)?
+    let root = tree.root
+    if tree.nodes[root].name != "episode" {
+        fail error("root element is <${tree.nodes[root].name}>, expected <episode>")
+    }
+    match xattr(tree.nodes[root], "xmlns") {
+        .Some(v) => if v != NS { fail error("namespace is missing or is not $NS") },
+        .None => fail error("namespace is missing or is not $NS"),
+    }
+    forbid_attrs(tree, root, ["version", "date", "lang", "priming", "seed"])?
+    if xattr(tree.nodes[root], "version") != .Some("1") {
+        fail error("version must be \"1\"")
+    }
+    let date = required_attr(tree, root, "date")?
+    let lang = required_attr(tree, root, "lang")?
+    let priming = mode_opt(xattr(tree.nodes[root], "priming"))? ?? .Error
+    let seed: i64 = match xattr(tree.nodes[root], "seed") {
+        .Some(value) => std.num.parse_i64(value.trim()) catch { _ => fail error("seed is not an integer") },
+        .None => {
+            let h = std.crypto.Sha256.new()
+            std.crypto.Sha256.update(mut h, source)
+            let digest = std.crypto.Sha256.finish(mut h)
+            let n: u64 = 0
+            for i in 0..8u64 { n = (n << 8) | digest[i].to_u64() }
+            n.to_i64()
+        }
+    }
+
+    let show: Option<Show> = .None
+    let title: Option<str> = .None
+    let shownotes: Option<Shownotes> = .None
+    let voices: Option<Vec<Voice>> = .None
+    let pools: Option<Vec<Pool>> = .None
+    let pronunciation: Vec<PronLayer> = []
+    let priming_block: Option<Priming> = .None
+    let mix: Option<Mix> = .None
+    let postproduction: Option<Postproduction> = .None
+    let timeline: Option<(u64, Vec<Node>)> = .None
+    let outputs: Option<Vec<Output>> = .None
+    let last: u64 = 0
+    let seen: [bool; 12] = [false; 12]
+
+    for child in xchild_elems(tree, root) {
+        let name = tree.nodes[child].name
+        let position: u64 = match name {
+            "show" => 0,
+            "title" => 1,
+            "description" => 2,
+            "shownotes" => 3,
+            "voices" => 4,
+            "sounds" => 5,
+            "pronunciation" => 6,
+            "priming" => 7,
+            "mix" => 8,
+            "postproduction" => 9,
+            "timeline" => 10,
+            "outputs" => 11,
+            other => fail error("<episode> does not allow <$other>"),
+        }
+        if position + 1 < last { fail error("<$name> is in the wrong order") }
+        if seen[position] && position != 6 { fail error("<$name> appears more than once") }
+        seen[position] = true
+        last = position + 1
+        match name {
+            "show" => show = .Some(parse_show(tree, child)?),
+            "title" => title = .Some(xtext(tree, child)),
+            "description" => {}
+            "shownotes" => shownotes = .Some(parse_shownotes(tree, child)?),
+            "voices" => voices = .Some(parse_voices(tree, child)?),
+            "sounds" => pools = .Some(parse_sounds(tree, child)?),
+            "pronunciation" => pronunciation.push(parse_pronunciation(tree, child)?),
+            "priming" => priming_block = .Some(parse_priming(tree, child)?),
+            "mix" => mix = .Some(parse_mix(tree, child)?),
+            "postproduction" => postproduction = .Some(parse_postproduction(tree, child)?),
+            "timeline" => timeline = .Some(parse_timeline(tree, child)?),
+            "outputs" => outputs = .Some(parse_outputs(tree, child)?),
+            _ => {}
+        }
+    }
+
+    let Some(show_val) = show else { fail error("episode/show is missing") }
+    let Some(voices_val) = voices else { fail error("episode/voices is missing") }
+    let Some(timeline_val) = timeline else { fail error("episode/timeline is missing") }
+    let Some(outputs_val) = outputs else { fail error("episode/outputs is missing") }
+    Episode {
+        date,
+        lang,
+        seed,
+        priming,
+        show: show_val,
+        title,
+        shownotes,
+        voices: voices_val,
+        pools: pools ?? [],
+        pronunciation,
+        priming_block,
+        mix: mix ?? Mix {},
+        postproduction: postproduction ?? Postproduction {},
+        timeline_root: timeline_val.0,
+        nodes: timeline_val.1,
+        outputs: outputs_val,
+    }
+}
+
+fn parse_show(tree: XTree, idx: u64) -> Show fails { Error } {
+    forbid_attrs(tree, idx, ["name", "kind"])?
+    let show = Show { name: required_attr(tree, idx, "name")? }
+    for child in xchild_elems(tree, idx) {
+        match tree.nodes[child].name {
+            "artwork" => {
+                forbid_attrs(tree, child, ["src", "credit", "copyright", "source", "prompt", "provider", "model", "color"])?
+                let src = required_attr(tree, child, "src")?
+                let parsed_src = match artwork_parse(src) {
+                    .Some(_) => src.trim().clone(),
+                    .None => src,
+                }
+                show.artwork = .Some(parsed_src)
+                show.artwork_credit = xattr(tree.nodes[child], "credit")
+                show.artwork_copyright = xattr(tree.nodes[child], "copyright")
+                show.artwork_source = xattr(tree.nodes[child], "source")
+                show.artwork_prompt = xattr(tree.nodes[child], "prompt")
+                show.artwork_provider = xattr(tree.nodes[child], "provider")
+                show.artwork_model = xattr(tree.nodes[child], "model")
+                show.artwork_color = xattr(tree.nodes[child], "color")
+            }
+            "author" => show.author = .Some(xtext(tree, child)),
+            "category" => show.category = .Some(xtext(tree, child)),
+            "link" => show.link = .Some(xtext(tree, child)),
+            other => fail error("<show> does not allow <$other>"),
+        }
+    }
+    show
+}
+
+fn parse_shownotes(tree: XTree, idx: u64) -> Shownotes fails { Error } {
+    forbid_attrs(tree, idx, ["type"])?
+    let kind: ShownotesKind = match xattr(tree.nodes[idx], "type") {
+        .None => .Text,
+        .Some("text") => .Text,
+        .Some("html") => .Html,
+        .Some("markdown") => .Markdown,
+        .Some(other) => fail error("unknown shownotes type: $other"),
+    }
+    Shownotes { kind, text: xtext(tree, idx) }
+}
+
+fn parse_voices(tree: XTree, idx: u64) -> Vec<Voice> fails { Error } {
+    forbid_attrs(tree, idx, [])?
+    let voices: Vec<Voice> = Vec.new()
+    for voice in xchild_elems(tree, idx) {
+        if tree.nodes[voice].name != "voice" {
+            fail error("<voices> does not allow <${tree.nodes[voice].name}>")
+        }
+        forbid_attrs(tree, voice, ["id", "provider", "model", "name", "style", "speed", "pitch", "lang"])?
+        voices.push(Voice {
+            id: required_attr(tree, voice, "id")?,
+            provider: required_attr(tree, voice, "provider")?,
+            model: required_attr(tree, voice, "model")?,
+            name: required_attr(tree, voice, "name")?,
+            style: xattr(tree.nodes[voice], "style"),
+            speed: number_attr(tree, voice, "speed")?,
+            pitch: number_attr(tree, voice, "pitch")?,
+            lang: xattr(tree.nodes[voice], "lang"),
+        })
+    }
+    if voices.len() == 0 { fail error("<voices> is empty") }
+    voices
+}
+
+fn parse_sounds(tree: XTree, idx: u64) -> Vec<Pool> fails { Error } {
+    forbid_attrs(tree, idx, [])?
+    let pools: Vec<Pool> = Vec.new()
+    for pool in xchild_elems(tree, idx) {
+        if tree.nodes[pool].name != "pool" {
+            fail error("<sounds> does not allow <${tree.nodes[pool].name}>")
+        }
+        forbid_attrs(tree, pool, ["id", "order", "gain", "gap", "credit", "copyright", "source"])?
+        let order: Order = match xattr(tree.nodes[pool], "order") {
+            .None => .Cycle,
+            .Some("cycle") => .Cycle,
+            .Some("random") => .Random,
+            .Some("first") => .First,
+            .Some(other) => fail error("unknown pool/@order: $other"),
+        }
+        let items: Vec<Audio> = Vec.new()
+        for item in xchild_elems(tree, pool) {
+            if tree.nodes[item].name != "audio" {
+                fail error("<pool> does not allow <${tree.nodes[item].name}>")
+            }
+            items.push(parse_audio(tree, item)?)
+        }
+        if items.len() == 0 { fail error("<pool> without <audio>") }
+        pools.push(Pool {
+            id: required_attr(tree, pool, "id")?,
+            order,
+            gain: number_attr(tree, pool, "gain")? ?? 0.0,
+            gap: duration_attr(tree, pool, "gap")? ?? 0.0,
+            credit: xattr(tree.nodes[pool], "credit"),
+            copyright: xattr(tree.nodes[pool], "copyright"),
+            source: xattr(tree.nodes[pool], "source"),
+            items,
+        })
+    }
+    pools
+}
+
+fn parse_pronunciation(tree: XTree, idx: u64) -> PronLayer fails { Error } {
+    forbid_attrs(tree, idx, ["lang"])?
+    let rules: Vec<PronRule> = Vec.new()
+    for child in xchild_elems(tree, idx) {
+        let name = tree.nodes[child].name
+        if name == "sub" {
+            forbid_attrs(tree, child, ["match", "say"])?
+            let wrong = required_attr(tree, child, "match")?
+            let say = required_attr(tree, child, "say")?
+            rules.push(.Sub(PronRuleSub { wrong, say }))
+        } else if name == "rule" {
+            forbid_attrs(tree, child, ["match", "replace", "flags"])?
+            let pattern = required_attr(tree, child, "match")?
+            let replace = required_attr(tree, child, "replace")?
+            let flags = xattr(tree.nodes[child], "flags") ?? ""
+            rules.push(.Rule(PronRuleRule { pattern, replace, flags }))
+        } else if name == "say-as" {
+            forbid_attrs(tree, child, ["match", "interpret-as"])?
+            let _ = required_attr(tree, child, "match")?
+            let interpret = required_attr(tree, child, "interpret-as")?
+            rules.push(.SayAs(PronRuleSayAs { interpret }))
+        } else if name == "protect" {
+            forbid_attrs(tree, child, ["term"])?
+            let term = required_attr(tree, child, "term")?
+            rules.push(.Protect(PronRuleProtect { term }))
+        } else {
+            fail error("<pronunciation> does not allow <$name>")
+        }
+    }
+    PronLayer { lang: xattr(tree.nodes[idx], "lang"), rules }
+}
+
+fn parse_priming(tree: XTree, idx: u64) -> Priming fails { Error } {
+    forbid_attrs(tree, idx, ["mode"])?
+    let mode = mode_opt(xattr(tree.nodes[idx], "mode"))?
+    let conflicts: Vec<Conflict> = Vec.new()
+    for child in xchild_elems(tree, idx) {
+        if tree.nodes[child].name != "conflict" {
+            fail error("<priming> does not allow <${tree.nodes[child].name}>")
+        }
+        forbid_attrs(tree, child, ["a", "b", "action"])?
+        conflicts.push(Conflict {
+            a: required_attr(tree, child, "a")?,
+            b: required_attr(tree, child, "b")?,
+            action: mode_opt(xattr(tree.nodes[child], "action"))?,
+        })
+    }
+    if conflicts.len() == 0 { fail error("<priming> without <conflict>") }
+    Priming { mode, conflicts }
+}
+
+fn parse_mix(tree: XTree, idx: u64) -> Mix fails { Error } {
+    forbid_attrs(tree, idx, ["loudness", "true-peak", "sample-rate", "crossfade", "duck"])?
+    let mix = Mix {}
+    if number_attr(tree, idx, "loudness")? is .Some(v) { mix.loudness = v }
+    if number_attr(tree, idx, "true-peak")? is .Some(v) { mix.true_peak = v }
+    if number_attr(tree, idx, "sample-rate")? is .Some(v) { mix.sample_rate = v.to_u32() }
+    if duration_attr(tree, idx, "crossfade")? is .Some(v) { mix.crossfade = v }
+    if number_attr(tree, idx, "duck")? is .Some(v) { mix.duck = v }
+    mix
+}
+
+fn parse_postproduction(tree: XTree, idx: u64) -> Postproduction fails { Error } {
+    forbid_attrs(tree, idx, [])?
+    let effects: Vec<Effect> = Vec.new()
+    for child in xchild_elems(tree, idx) {
+        let name = tree.nodes[child].name
+        if name == "high-pass" {
+            forbid_attrs(tree, child, ["frequency"])?
+            let Some(f) = number_attr(tree, child, "frequency")? else { fail error("high-pass without frequency") }
+            effects.push(.HighPass(EffectHighPass { frequency: f }))
+        } else if name == "low-pass" {
+            forbid_attrs(tree, child, ["frequency"])?
+            let Some(f) = number_attr(tree, child, "frequency")? else { fail error("low-pass without frequency") }
+            effects.push(.LowPass(EffectLowPass { frequency: f }))
+        } else if name == "equalizer" {
+            forbid_attrs(tree, child, ["type", "frequency", "gain", "q"])?
+            let kind: EqKind = match xattr(tree.nodes[child], "type") {
+                .None => .Peak,
+                .Some("peak") => .Peak,
+                .Some("low-shelf") => .LowShelf,
+                .Some("high-shelf") => .HighShelf,
+                .Some(other) => fail error("unknown equalizer type: $other"),
+            }
+            let Some(f) = number_attr(tree, child, "frequency")? else { fail error("equalizer without frequency") }
+            let Some(g) = number_attr(tree, child, "gain")? else { fail error("equalizer without gain") }
+            effects.push(.Equalizer(EffectEqualizer {
+                kind, frequency: f, gain: g, q: number_attr(tree, child, "q")?,
+            }))
+        } else if name == "compressor" {
+            forbid_attrs(tree, child, ["threshold", "ratio", "attack", "release", "makeup"])?
+            let Some(th) = number_attr(tree, child, "threshold")? else { fail error("compressor without threshold") }
+            effects.push(.Compressor(EffectCompressor {
+                threshold: th,
+                ratio: number_attr(tree, child, "ratio")? ?? 2.0,
+                attack: duration_attr(tree, child, "attack")? ?? 0.020,
+                release: duration_attr(tree, child, "release")? ?? 0.250,
+                makeup: number_attr(tree, child, "makeup")? ?? 0.0,
+            }))
+        } else if name == "limiter" {
+            forbid_attrs(tree, child, ["ceiling", "attack", "release"])?
+            effects.push(.Limiter(EffectLimiter {
+                ceiling: number_attr(tree, child, "ceiling")? ?? -1.0,
+                attack: duration_attr(tree, child, "attack")? ?? 0.005,
+                release: duration_attr(tree, child, "release")? ?? 0.050,
+            }))
+        } else {
+            fail error("<postproduction> does not allow <$name>")
+        }
+    }
+    Postproduction { effects }
+}
+
+fn parse_timeline(tree: XTree, idx: u64) -> (u64, Vec<Node>) fails { Error } {
+    forbid_attrs(tree, idx, [])?
+    let elems = xchild_elems(tree, idx)
+    if elems.len() == 0 { fail error("<timeline> without <seq>") }
+    if elems.len() > 1 { fail error("<timeline> has more than one child") }
+    let seq = elems[0]
+    if tree.nodes[seq].name != "seq" { fail error("<timeline> does not start with <seq>") }
+    let nodes: Vec<Node> = Vec.new()
+    let root = build_node(tree, seq, "timeline", Style {}, mut nodes)?
+    (root, nodes)
+}
+
+fn video_size(tree: XTree, idx: u64) -> Option<(u32, u32)> fails { Error } {
+    let Some(value) = xattr(tree.nodes[idx], "video") else { return .None }
+    let xpos = value.find("x") catch { _ => fail error("video needs WIDTHxHEIGHT: $value") }
+    let wtext = value[0..xpos]
+    let htext = value[xpos + 1..]
+    let w = std.num.parse_u64(wtext) catch { _ => fail error("video width is not a number: $value") }
+    let h = std.num.parse_u64(htext) catch { _ => fail error("video height is not a number: $value") }
+    if w == 0 || h == 0 { fail error("video dimensions must be positive: $value") }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+fn artwork_flag(tree: XTree, idx: u64) -> bool fails { Error } {
+    match xattr(tree.nodes[idx], "artwork") {
+        .Some("card") => fail error("<output>/@artwork is only true or false; a generated cover belongs in <show><artwork src=\"card\"/></show>"),
+        .Some("auto") => fail error("<output>/@artwork is only true or false; a generated cover belongs in <show><artwork src=\"auto\"/></show>"),
+        _ => bool_attr(tree, idx, "artwork", true)?,
+    }
+}
+
+fn parse_outputs(tree: XTree, idx: u64) -> Vec<Output> fails { Error } {
+    forbid_attrs(tree, idx, [])?
+    let outputs: Vec<Output> = Vec.new()
+    for out in xchild_elems(tree, idx) {
+        if tree.nodes[out].name != "output" {
+            fail error("<outputs> does not allow <${tree.nodes[out].name}>")
+        }
+        forbid_attrs(tree, out, ["file", "container", "codec", "bitrate", "channels", "sample-rate", "chapters", "artwork", "video", "image"])?
+        let container = match required_attr(tree, out, "container")? {
+            "mp4" => FileFormat.Mp4,
+            "wav" => FileFormat.Wav,
+            "flac" => FileFormat.Flac,
+            "mp3" => FileFormat.Mp3,
+            other => fail error("unknown container: $other"),
+        }
+        let codec = match xattr(tree.nodes[out], "codec") {
+            .None => codec_default_for(container),
+            .Some("aac") => Codec.Aac,
+            .Some("pcm") => Codec.Pcm,
+            .Some("flac") => Codec.Flac,
+            .Some("mp3") => Codec.Mp3,
+            .Some(other) => fail error("unknown codec: $other"),
+        }
+        let channels = (number_attr(tree, out, "channels")? ?? 2.0).to_u8()
+        let sample_rate: Option<u32> = match number_attr(tree, out, "sample-rate")? {
+            .Some(v) => Option.Some(v.to_u32()),
+            .None => Option.None,
+        }
+        outputs.push(Output {
+            file: required_attr(tree, out, "file")?,
+            container,
+            codec,
+            bitrate: xattr(tree.nodes[out], "bitrate"),
+            channels,
+            sample_rate,
+            chapters: bool_attr(tree, out, "chapters", true)?,
+            artwork: artwork_flag(tree, out)?,
+            video: video_size(tree, out)?,
+            image: xattr(tree.nodes[out], "image"),
+        })
+    }
+    if outputs.len() == 0 { fail error("<outputs> is empty") }
+    outputs
+}
+
+fn parse_style(tree: XTree, idx: u64) -> Style fails { Error } {
+    Style {
+        style: xattr(tree.nodes[idx], "style"),
+        speed: number_attr(tree, idx, "speed")?,
+        pitch: number_attr(tree, idx, "pitch")?,
+        lang: xattr(tree.nodes[idx], "lang"),
+    }
+}
+
+fn style_inherit(parent: Style, child: Style) -> Style {
+    Style {
+        style: match child.style { .Some(v) => .Some(v.clone()), .None => parent.style.clone() },
+        speed: match child.speed { .Some(v) => .Some(v), .None => parent.speed },
+        pitch: match child.pitch { .Some(v) => .Some(v), .None => parent.pitch },
+        lang: match child.lang { .Some(v) => .Some(v.clone()), .None => parent.lang.clone() },
+    }
+}
+
+fn timing_parts(tree: XTree, idx: u64) -> (Option<str>, Option<TimeRef>, Option<TimeRef>) fails { Error } {
+    let id = xattr(tree.nodes[idx], "id")
+    let begin: Option<TimeRef> = match xattr(tree.nodes[idx], "begin") {
+        .Some(v) => .Some(time_ref(v)?),
+        .None => .None,
+    }
+    let end: Option<TimeRef> = match xattr(tree.nodes[idx], "end") {
+        .Some(v) => .Some(time_ref(v)?),
+        .None => .None,
+    }
+    (id, begin, end)
+}
+
+fn build_node(tree: XTree, idx: u64, parent: str, inherited: Style, mut nodes: Vec<Node>) -> u64 fails { Error } {
+    let name = tree.nodes[idx].name
+    if name == "seq" || name == "par" {
+        let is_par = name == "par"
+        if is_par {
+            forbid_attrs(tree, idx, ["id", "begin", "end", "style", "speed", "pitch", "lang", "endsync"])?
+        } else {
+            forbid_attrs(tree, idx, ["id", "begin", "end", "style", "speed", "pitch", "lang"])?
+        }
+        let endsync: Option<Ends> = if is_par {
+            match xattr(tree.nodes[idx], "endsync") {
+                .None => .None,
+                .Some("first") => .Some(.First),
+                .Some("last") => .Some(.Last),
+                .Some(id) => .Some(.Id(id)),
+            }
+        } else { .None }
+        let effective = style_inherit(inherited, parse_style(tree, idx)?)
+        let children: Vec<u64> = Vec.new()
+        for child in xchild_elems(tree, idx) {
+            children.push(build_node(tree, child, name, effective.clone(), mut nodes)?)
+        }
+        let (id, begin, end) = timing_parts(tree, idx)?
+        let kind = if is_par { NodeKind.Par } else { NodeKind.Seq }
+        let out = nodes.len()
+        nodes.push(Node { id, begin, end, endsync, children, kind })
+        return out
+    }
+    if name == "speech" {
+        forbid_attrs(tree, idx, ["id", "begin", "end", "style", "speed", "pitch", "lang", "speaker", "src", "priming"])?
+        let src = xattr(tree.nodes[idx], "src")
+        let txt = xtext(tree, idx)
+        if src is .Some(_) && txt.len() > 0 { fail error("<speech> has both src and text") }
+        let (id, begin, end) = timing_parts(tree, idx)?
+        let effective = style_inherit(inherited, parse_style(tree, idx)?)
+        let speaker = required_attr(tree, idx, "speaker")?
+        let priming = mode_opt(xattr(tree.nodes[idx], "priming"))?
+        let units = parse_units(tree, idx)?
+        let out = nodes.len()
+        nodes.push(Node {
+            id, begin, end, endsync: .None, children: [],
+            kind: .Speech(SpeechData { style: effective, priming, speaker, src, units, unit_durations: [], unit_files: [] }),
+        })
+        return out
+    }
+    if name == "audio" {
+        let a = parse_audio(tree, idx)?
+        let (id, begin, end) = timing_parts(tree, idx)?
+        let data = AudioData {
+            src: a.src, credit: a.credit, copyright: a.copyright, source: a.source,
+            role: a.role, gain: a.gain, trim: a.trim, fade_in: a.fade_in, fade_out: a.fade_out,
+        }
+        let out = nodes.len()
+        nodes.push(Node { id, begin, end, endsync: .None, children: [], kind: .Audio(data) })
+        return out
+    }
+    if name == "bed" {
+        if parent != "par" { fail error("<bed> is outside a <par>") }
+        forbid_attrs(tree, idx, ["id", "begin", "end", "src", "credit", "copyright", "source", "gain", "duck", "loop", "fade-in", "fade-out"])?
+        let data = BedData {
+            src: required_attr(tree, idx, "src")?,
+            credit: xattr(tree.nodes[idx], "credit"),
+            copyright: xattr(tree.nodes[idx], "copyright"),
+            source: xattr(tree.nodes[idx], "source"),
+            gain: number_attr(tree, idx, "gain")? ?? 0.0,
+            duck: bool_attr(tree, idx, "duck", true)?,
+            loop_: bool_attr(tree, idx, "loop", false)?,
+            fade_in: duration_attr(tree, idx, "fade-in")? ?? 0.0,
+            fade_out: duration_attr(tree, idx, "fade-out")? ?? 0.0,
+        }
+        let (id, begin, end) = timing_parts(tree, idx)?
+        let out = nodes.len()
+        nodes.push(Node { id, begin, end, endsync: .None, children: [], kind: .Bed(data) })
+        return out
+    }
+    if name == "pause" {
+        forbid_attrs(tree, idx, ["id", "begin", "end", "time"])?
+        let time = duration_value(required_attr(tree, idx, "time")?)?
+        let (id, begin, end) = timing_parts(tree, idx)?
+        let out = nodes.len()
+        nodes.push(Node { id, begin, end, endsync: .None, children: [], kind: .Pause(PauseData { time }) })
+        return out
+    }
+    if name == "separator" {
+        forbid_attrs(tree, idx, ["id", "begin", "end", "pool", "gain"])?
+        let pool = required_attr(tree, idx, "pool")?
+        let gain = number_attr(tree, idx, "gain")?
+        let (id, begin, end) = timing_parts(tree, idx)?
+        let out = nodes.len()
+        nodes.push(Node { id, begin, end, endsync: .None, children: [], kind: .Separator(SeparatorData { pool, gain }) })
+        return out
+    }
+    if name == "chapter" {
+        forbid_attrs(tree, idx, ["title", "img", "img-credit", "img-copyright", "img-source", "url", "hidden"])?
+        let data = ChapterData {
+            title: required_attr(tree, idx, "title")?,
+            img: xattr(tree.nodes[idx], "img"),
+            img_credit: xattr(tree.nodes[idx], "img-credit"),
+            img_copyright: xattr(tree.nodes[idx], "img-copyright"),
+            img_source: xattr(tree.nodes[idx], "img-source"),
+            url: xattr(tree.nodes[idx], "url"),
+            hidden: bool_attr(tree, idx, "hidden", false)?,
+        }
+        let out = nodes.len()
+        nodes.push(Node { id: .None, begin: .None, end: .None, endsync: .None, children: [], kind: .Chapter(data) })
+        return out
+    }
+    if name == "ad" {
+        if parent != "seq" { fail error("<ad> is outside a <seq>") }
+        forbid_attrs(tree, idx, [])?
+        let children: Vec<u64> = Vec.new()
+        for child in xchild_elems(tree, idx) {
+            let cname = tree.nodes[child].name
+            if cname == "ad" || cname == "chapter" { fail error("<ad> cannot contain <$cname>") }
+            children.push(build_node(tree, child, "ad", inherited.clone(), mut nodes)?)
+        }
+        let (id, begin, end) = timing_parts(tree, idx)?
+        let out = nodes.len()
+        nodes.push(Node { id, begin, end, endsync: .None, children, kind: .Ad })
+        return out
+    }
+    fail error("<$parent> does not allow <$name>")
+}
+
+fn parse_audio(tree: XTree, idx: u64) -> Audio fails { Error } {
+    forbid_attrs(tree, idx, ["id", "begin", "end", "src", "credit", "copyright", "source", "role", "gain", "trim", "fade-in", "fade-out"])?
+    let role = match xattr(tree.nodes[idx], "role") {
+        .None => Role.Sfx,
+        .Some(value) => match role_parse(value) {
+            .Some(r) => r,
+            .None => fail error("unknown role: $value"),
+        },
+    }
+    let trim: Option<(f64, f64)> = match xattr(tree.nodes[idx], "trim") {
+        .None => .None,
+        .Some(value) => {
+            let dash = value.find("-") catch { _ => fail error("trim without a range: $value") }
+            let start = duration_value(value[0..dash])?
+            let end = duration_value(value[dash + 1..])?
+            .Some((start, end))
+        }
+    }
+    let (id, _, _) = timing_parts(tree, idx)?
+    Audio {
+        id,
+        src: required_attr(tree, idx, "src")?,
+        credit: xattr(tree.nodes[idx], "credit"),
+        copyright: xattr(tree.nodes[idx], "copyright"),
+        source: xattr(tree.nodes[idx], "source"),
+        role,
+        gain: number_attr(tree, idx, "gain")? ?? 0.0,
+        trim,
+        fade_in: duration_attr(tree, idx, "fade-in")? ?? 0.0,
+        fade_out: duration_attr(tree, idx, "fade-out")? ?? 0.0,
+    }
+}
+
+struct UnitsAcc {
+    out: Vec<Unit>
+    current: str
+    gap: f64
+}
+
+fn units_flush(mut acc: UnitsAcc, gap: f64) {
+    let normalized = normalize_ws(acc.current)
+    acc.current = ""
+    if normalized.len() == 0 { return }
+    if acc.out.len() > 0 {
+        let n = acc.out.len()
+        acc.out[n - 1].gap_after = acc.gap
+    }
+    acc.out.push(Unit { text: normalized, gap_after: 0.0 })
+    acc.gap = gap
+}
+
+fn walk_units(tree: XTree, idx: u64, mut acc: UnitsAcc) fails { Error } {
+    for c in tree.nodes[idx].children {
+        match c {
+            .Text(t) => acc.current.push(t),
+            .Elem(child) => {
+                let name = tree.nodes[child].name
+                if name == "break" {
+                    forbid_attrs(tree, child, ["time"])?
+                    let time = duration_value(required_attr(tree, child, "time")?)?
+                    units_flush(mut acc, time)
+                } else if name == "isolate" {
+                    forbid_attrs(tree, child, [])?
+                    units_flush(mut acc, SPLICE_GAP)
+                } else if name == "emphasis" {
+                    forbid_attrs(tree, child, ["level"])?
+                    walk_units(tree, child, mut acc)?
+                } else if name == "prosody" {
+                    forbid_attrs(tree, child, ["rate", "pitch", "volume"])?
+                    walk_units(tree, child, mut acc)?
+                } else {
+                    fail error("<speech> does not allow <$name>")
+                }
+            }
+        }
+    }
+}
+
+fn parse_units(tree: XTree, idx: u64) -> Vec<Unit> fails { Error } {
+    let acc = UnitsAcc { out: [], current: "", gap: 0.0 }
+    walk_units(tree, idx, mut acc)?
+    units_flush(mut acc, 0.0)
+    if acc.out.len() > 0 {
+        let n = acc.out.len()
+        acc.out[n - 1].gap_after = 0.0
+    }
+    acc.out
+}

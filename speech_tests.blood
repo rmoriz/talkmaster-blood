@@ -1,0 +1,80 @@
+namespace talkmaster
+
+const DOC: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<episode xmlns="urn:podml:1" version="1" date="2026-01-01" lang="de">
+  <show name="T"/>
+  <voices><voice id="h" provider="silent" model="m" name="n"/></voices>
+  <pronunciation lang="de"><sub match="CSU" say="Cä Es U"/></pronunciation>
+  <timeline><seq><speech speaker="h">Die CSU tagt.</speech></seq></timeline>
+  <outputs><output file="o.wav" container="wav" codec="pcm" chapters="false" artwork="false"/></outputs>
+</episode>
+"#
+
+const PRIMING_DOC: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<episode xmlns="urn:podml:1" version="1" date="2026-01-01" lang="de">
+  <show name="T"/>
+  <voices><voice id="h" provider="silent" model="m" name="n"/></voices>
+  <priming><conflict a="CSU" b="CDU"/></priming>
+  <timeline><seq><speech speaker="h">Die CSU und die CDU tagen.</speech></seq></timeline>
+  <outputs><output file="o.wav" container="wav" codec="pcm" chapters="false" artwork="false"/></outputs>
+</episode>
+"#
+
+test "splits sentences" {
+    let parts = sentences("One. Two! Three?")
+    assert parts.len() == 3
+    assert parts[0] == "One."
+    assert parts[1] == "Two!"
+    assert parts[2] == "Three?"
+}
+
+test "keeps abbreviations separate like the reference" {
+    let parts = sentences("Dr. Alvarez counted 42 doors. Then he left.")
+    assert parts.len() == 3
+    assert parts[0] == "Dr."
+}
+
+test "applies substitution" {
+    let ep = parse_episode(DOC)?
+    let rules = rules_compile(ep)?
+    let warned: Vec<str> = []
+    let out = rules_pronounce(rules, "de", "Die CSU tagt.", mut warned)
+    assert out == "Die Cä Es U tagt."
+}
+
+test "detects priming conflict" {
+    let ep = parse_episode(PRIMING_DOC)?
+    let rules = rules_compile(ep)?
+    let r: Result<PrimingMode, Error> = try { rules_mode_for(rules, .None, "Die CSU und die CDU tagen.")? }
+    let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+    assert msg.contains("priming conflict")
+}
+
+test "split mode splits sentences" {
+    let ep = parse_episode(PRIMING_DOC)?
+    let rules = rules_compile(ep)?
+    let chunks = rules_split_conflicts(rules, "Die CSU tagt. Heute CDU.")?
+    assert chunks.len() == 2
+    let r: Result<Vec<str>, Error> = try { rules_split_conflicts(rules, "Die CSU und die CDU tagen.")? }
+    assert r is .Err(_)
+}
+
+test "rejects invalid conflict pattern" {
+    let broken = PRIMING_DOC.replace("<conflict a=\"CSU\" b=\"CDU\"/>", "<conflict a=\"(\" b=\"x\"/>")
+    let ep = parse_episode(broken)?
+    let r: Result<Rules, Error> = try { rules_compile(ep)? }
+    let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+    assert msg.contains("conflict pattern is invalid")
+}
+
+test "rule with flags replaces" {
+    let doc = DOC.replace(
+        "<pronunciation lang=\"de\"><sub match=\"CSU\" say=\"Cä Es U\"/></pronunciation>",
+        "<pronunciation><rule match=\"csu\" replace=\"See Ess U\" flags=\"i\"/></pronunciation>",
+    )
+    let ep = parse_episode(doc)?
+    let rules = rules_compile(ep)?
+    let warned: Vec<str> = []
+    let out = rules_pronounce(rules, "de", "Die CSU tagt.", mut warned)
+    assert out == "Die See Ess U tagt."
+}

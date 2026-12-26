@@ -1,0 +1,236 @@
+namespace talkmaster
+
+const VERSION: str = "0.2.0"
+
+const HELP: str = "talkmaster 0.2.0
+Renderer for PODML documents
+
+Usage: talkmaster [-v...] <COMMAND>
+
+Commands:
+  check   Parse and validate a document. No audio is produced
+  bom     Print a bill of materials: every asset with its credits
+  render  Render a document into every output it declares
+
+Options:
+  -v, --verbose...  Increase detail on stderr; repeat for more (-v, -vv, -vvv)
+  -h, --help        Print help
+  -V, --version     Print version
+"
+
+pub fn stdout_line(s: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out("$s\n") catch { _ => fail error("cannot write to stdout") }
+}
+
+pub fn stderr_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn log_step(verbose: u8, msg: str) needs { std.sys.Stdio } {
+    if verbose >= 1 { std.sys.Stdio.eprintln("talkmaster: $msg") }
+}
+
+fn log_detail(verbose: u8, msg: str) needs { std.sys.Stdio } {
+    if verbose >= 2 { std.sys.Stdio.eprintln("  $msg") }
+}
+
+struct Cli {
+    verbose: u8
+    command: str
+    doc: str
+    json: bool = false
+    force: bool = false
+    no_voice_guard: bool = false
+    tts: Option<str> = .None
+    config: Option<str> = .None
+    out: Option<str> = .None
+    jobs: Option<u64> = .None
+    help: bool = false
+    version: bool = false,
+}
+
+fn need_value(args: Vec<str>, i: u64, flag: str) -> str fails { Error } {
+    if i + 1 >= args.len() { fail error("$flag needs a value") }
+    args[i + 1].clone()
+}
+
+fn is_verbose_token(a: str) -> bool {
+    if a.len() < 2 || !a.starts_with("-") { return false }
+    let b: [u8] = a
+    for i in 1..b.len() {
+        if b[i] != 'v' { return false }
+    }
+    true
+}
+
+fn parse_cli(args: Vec<str>) -> Cli fails { Error } {
+    let cli = Cli { verbose: 0, command: "", doc: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" { cli.help = true; return cli }
+        if a == "-V" || a == "--version" { cli.version = true; return cli }
+        if a == "-v" || a == "--verbose" {
+            cli.verbose += 1
+        } else if is_verbose_token(a) {
+            cli.verbose += (a.len() - 1).to_u8()
+        } else if a.starts_with("-") {
+            if cli.command.len() == 0 { fail error("unexpected argument: $a") }
+            if a == "--config" { cli.config = .Some(need_value(args, i, a)?); i += 1 }
+            else if a == "--out" { cli.out = .Some(need_value(args, i, a)?); i += 1 }
+            else if a == "--tts" { cli.tts = .Some(need_value(args, i, a)?); i += 1 }
+            else if a == "--jobs" {
+                let v = need_value(args, i, a)?
+                let n = std.num.parse_u64(v.trim()) catch { _ => fail error("--jobs is not a number: $v") }
+                cli.jobs = .Some(n)
+                i += 1
+            } else if a == "--json" && cli.command == "bom" { cli.json = true }
+            else if a == "--force" && cli.command == "render" { cli.force = true }
+            else if a == "--no-voice-guard" && cli.command == "render" { cli.no_voice_guard = true }
+            else { fail error("unexpected argument: $a") }
+        } else {
+            if cli.command.len() == 0 {
+                if !(a == "check" || a == "bom" || a == "render") { fail error("unrecognized subcommand: $a") }
+                cli.command = a
+            } else if cli.doc.len() == 0 {
+                cli.doc = a
+            } else {
+                fail error("unexpected argument: $a")
+            }
+        }
+        i += 1
+    }
+    if cli.command.len() == 0 { fail error("a subcommand is required (check, bom, render)") }
+    if cli.doc.len() == 0 { fail error("the document path is required") }
+    cli
+}
+
+fn read_document(doc: str) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let text = read_document_text(doc)?
+    let canonical = std.path.resolve(doc) catch {
+        _ => fail error("document is missing: $doc"),
+    }
+    let root = std.path.parent(canonical) catch {
+        _ => fail error("document has no parent directory"),
+    }
+    (text, root)
+}
+
+fn count_speeches(episode: Episode, idx: u64) -> u64 {
+    let n: u64 = 0
+    if episode.nodes[idx].kind is .Speech(_) { n += 1 }
+    for c in episode.nodes[idx].children {
+        n += count_speeches(episode, c)
+    }
+    n
+}
+
+fn cmd_check(cli: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let (text, root) = read_document(cli.doc)?
+    log_step(cli.verbose, "parse ${cli.doc}")
+    let episode = parse_episode(text)?
+    let providers = providers_load(root, cli.config)?
+    log_step(cli.verbose, "validate")
+    validate(episode, root, providers)?
+    let speeches = count_speeches(episode, episode.timeline_root)
+    stdout_line("ok: ${episode.date} · ${episode.outputs.len()} outputs · $speeches speech blocks")?
+}
+
+fn cmd_bom(cli: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let (text, root) = read_document(cli.doc)?
+    log_step(cli.verbose, "parse ${cli.doc}")
+    let episode = parse_episode(text)?
+    let providers = providers_load(root, cli.config)?
+    log_step(cli.verbose, "validate")
+    validate(episode, root, providers)?
+    let entries = bom_build(episode)
+    log_detail(cli.verbose, "${entries.len()} assets")
+    let body = if cli.json { bom_json(entries) } else { bom_markdown(entries) }
+    match cli.out {
+        .Some(path) => {
+            write_text_file(path, body)?
+            stdout_line(path)?
+        },
+        .None => stdout_line(body)?,
+    }
+}
+
+fn cmd_render(cli: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client } fails { Error } {
+    let (text, root) = read_document(cli.doc)?
+    log_step(cli.verbose, "parse ${cli.doc}")
+    let episode = parse_episode(text)?
+    let providers = providers_load(root, cli.config)?
+    log_step(cli.verbose, "validate")
+    validate(episode, root, providers)?
+
+    let warnings: Vec<str> = []
+    log_step(cli.verbose, "prepare speech units")
+    prepare_all_speeches(mut episode, root, mut warnings)?
+
+    let config = tts_config_new(providers)
+    config.provider = cli.tts.clone()
+    config.force = cli.force
+    match cli.jobs { .Some(j) => config.jobs = j, .None => {} }
+    config.voice_guard = !cli.no_voice_guard
+    log_step(cli.verbose, "synthesize")
+    synthesize_all(mut episode, root, config.clone(), mut warnings)?
+
+    log_step(cli.verbose, "resolve timeline")
+    let resolved = resolve_timeline(episode, root)?
+    let mix_path = std.path.join(std.path.join(root, ".talkmaster"), "mix.wav")
+    if cli.force {
+        try { std.sys.Fs.remove(mix_path)? } catch { std.sys.IoError { .. } => {} }
+    }
+    log_step(cli.verbose, "mix")
+    log_detail(cli.verbose, "postproduction ${episode.postproduction.effects.len()} effect(s)")
+    mix_audio(resolved.clone(), episode.mix.clone(), episode.postproduction.clone(), mix_path.clone())?
+
+    log_step(cli.verbose, "artwork")
+    image_generate(mut episode, root, config, resolved.duration, cli.force)?
+
+    let base: str = match cli.out.clone() {
+        .None => root.clone(),
+        .Some(p) => {
+            let path = p.clone()
+            if path.starts_with("/") { path } else { std.path.join(root, path) }
+        },
+    }
+    log_step(cli.verbose, "encode")
+    let written = encode_all(episode, resolved.clone(), mix_path, base, root)?
+    for w in warnings { stderr_line("warning: $w") }
+    for p in written { stdout_line(p)? }
+    let visible: u64 = 0
+    for ch in resolved.chapters { if !ch.hidden { visible += 1 } }
+    stdout_line("duration ${fmt_fixed(resolved.duration, 1)}s · $visible chapters · ${resolved.ads.len()} ad positions")?
+}
+
+pub fn main() -> u8 {
+    let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(client_cfg) } {
+        try {
+            let args = std.os.args()
+            let cli = parse_cli(args)?
+            if cli.help {
+                stdout_line(HELP)?
+                return 0
+            }
+            if cli.version {
+                stdout_line("talkmaster $VERSION")?
+                return 0
+            }
+            if cli.command == "check" {
+                cmd_check(cli)?
+            } else if cli.command == "bom" {
+                cmd_bom(cli)?
+            } else {
+                cmd_render(cli)?
+            }
+            0
+        } catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1
+            }
+        }
+    }
+}

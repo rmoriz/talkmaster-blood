@@ -1,0 +1,125 @@
+namespace talkmaster
+
+test "loads the system font and rasterizes a glyph" {
+    provide { std.sys.Host } {
+        let path = find_font()?
+        assert file_exists(path)
+        let font = ttf_load(path)?
+        assert font.units_per_em > 0
+        let cp: u32 = 'A'
+        let gid = ttf_glyph_index(font, cp)
+        assert gid != 0
+        let bmp = ttf_rasterize(font, cp, 88.0)
+        assert bmp.width > 10
+        assert bmp.height > 10
+        let ink: u64 = 0
+        for a in bmp.alpha { if a > 0 { ink += 1 } }
+        assert ink > 20
+    }
+}
+
+test "formats durations below and above an hour" {
+    assert format_duration(59.4) == "0:59"
+    assert format_duration(754.0) == "12:34"
+    assert format_duration(3725.0) == "1:02:05"
+}
+
+test "maps mix effects to ffmpeg filters" {
+    let high = effect_filter(.HighPass(EffectHighPass { frequency: 80.0 }))
+    assert high == "highpass=f=80"
+    let shelf = effect_filter(.Equalizer(EffectEqualizer { kind: .LowShelf, frequency: 100.0, gain: 2.0, q: .None }))
+    assert shelf == "bass=g=2:f=100"
+    let comp = effect_filter(.Compressor(EffectCompressor { threshold: -18.0, ratio: 2.5, attack: 0.02, release: 0.25, makeup: 2.0 }))
+    assert comp.contains("threshold=-18dB")
+    assert comp.contains("makeup=1.2589")
+    let lim = effect_filter(.Limiter(EffectLimiter { ceiling: -1.0, attack: 0.005, release: 0.05 }))
+    assert lim.contains("alimiter=limit=0.89125")
+}
+
+test "mix windows cover the programme" {
+    assert mix_windows(0.0).len() == 0
+    let ws = mix_windows(SEGMENT_TEST * 2.5)
+    assert ws.len() == 3
+    assert ws[0].0 == 0.0
+    assert ws[0].1 == SEGMENT_TEST
+    assert ws[2].0 == SEGMENT_TEST * 2.0
+    assert ws[2].1 == SEGMENT_TEST * 2.5
+}
+
+const SEGMENT_TEST: f64 = 120.0
+
+test "fmt_fixed rounds and trims json numbers" {
+    assert fmt_fixed(1.2589254, 4) == "1.2589"
+    assert fmt_json_f64(5.659999999) == "5.66"
+    assert fmt_json_f64(2.0) == "2"
+    assert fmt_json_f64(-0.0000001) == "0"
+}
+
+test "parse_say_voices reads padded names and parentheses" {
+    let text = "Anna                de_DE    # Hello! My name is Anna.\nAnna (Premium)      de_DE    # Hello!\nEddy (Deutsch (Deutschland)) de_DE    # Hello!\nBad News            en_US    # Hello!\nMajed               ar_001   # مرحبًا\n"
+    let voices = parse_say_voices(text)
+    assert voices.len() == 5
+    assert voices[0] == "Anna"
+    assert voices[1] == "Anna (Premium)"
+    assert voices[2] == "Eddy (Deutsch (Deutschland))"
+    assert voices[3] == "Bad News"
+    assert voices[4] == "Majed"
+}
+
+test "check_installed reports every unknown Apple voice" {
+    let installed: Vec<str> = ["Anna", "Petra (Premium)"]
+    let needed: Vec<str> = ["Anna (Premium)", "Petra (Premium)", "Foo"]
+    let r: Result<(), Error> = try { check_installed(needed, installed)? }
+    let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+    assert msg.contains("Anna (Premium)")
+    assert msg.contains("Foo")
+    assert !msg.contains("Petra")
+    assert msg.contains("say -v '?'")
+}
+
+test "openrouter body carries language and instructions" {
+    let voice = Voice { id: "v", provider: "openrouter", model: "google/gemini-3.8-flash-tts", name: "Umbriel" }
+    let body = openrouter_body("Rathaus-Umschau.", voice, .Some("warm"), "de-DE")
+    assert body.contains("\"language\": \"de\"")
+    assert body.contains("\"instructions\": \"warm Sprich Deutsch.\"")
+    assert body.contains("\"voice\": \"Umbriel\"")
+    assert body.contains("\"response_format\": \"pcm\"")
+}
+
+test "prompt voice bodies keep the description and skip language fields" {
+    let voice = Voice { id: "v", provider: "openrouter", model: "qwen/qwen-audio-3.1-tts-next", name: "Bright female voice" }
+    let body = openrouter_body("Hello.", voice, .Some("narrating"), "en-GB")
+    assert body.contains("\"input\": \"Bright female voice, narrating. \\\"Hello.\\\"\"")
+    assert body.contains("\"response_format\": \"wav\"")
+    assert !body.contains("\"language\"")
+    assert !body.contains("\"instructions\"")
+    assert !body.contains("\"voice\"")
+}
+
+test "voice prompt terminates the description" {
+    let voice = Voice { id: "v", provider: "openrouter", model: "m", name: "Bright female voice" }
+    assert voice_prompt("Hello.", voice, .None) == "Bright female voice. \"Hello.\""
+}
+
+test "duration plausibility bounds" {
+    assert !duration_plausible("Rathaus-Umschau.", 0.70)
+    assert duration_plausible("Rathaus-Umschau.", 1.60)
+    assert !duration_plausible("Rathaus-Umschau.", 9.00)
+    assert duration_plausible("Ja.", 0.40)
+    assert !duration_plausible("Ja.", 0.05)
+}
+
+test "unit key separates prompt and catalog voices and ignores elevenlabs style" {
+    let b = Backend { kind: .OpenRouter, name: "openrouter", base_url: "https://openrouter.ai/api/v1", key: .None }
+    let prompt = Voice { id: "v", provider: "openrouter", model: "qwen/qwen-audio-3.1-tts-next", name: "n" }
+    let catalog = Voice { id: "v", provider: "openrouter", model: "google/gemini-3.8-flash-tts", name: "n" }
+    assert unit_key("Hello.", b, prompt, .None, 1.0, 0.0, "de") != unit_key("Hello.", b, catalog, .None, 1.0, 0.0, "de")
+    let el = Backend { kind: .ElevenLabs, name: "elevenlabs", base_url: "https://api.elevenlabs.io/v1", key: .None }
+    let spoken = Voice { id: "v", provider: "elevenlabs", model: "eleven_v4", name: "JBFqnCBsd6RMkjVDRZzb" }
+    assert unit_key("Hello.", el, spoken, .None, 1.0, 0.0, "de") == unit_key("Hello.", el, spoken, .Some("whispering"), 1.0, 0.0, "en")
+}
+
+test "elevenlabs url encodes the voice id and asks for pcm" {
+    assert elevenlabs_url("https://x/v1", "a b/c") == "https://x/v1/text-to-speech/a%20b%2Fc?output_format=pcm_24000"
+    assert elevenlabs_url("https://x/v1/", "id") == "https://x/v1/text-to-speech/id?output_format=pcm_24000"
+}

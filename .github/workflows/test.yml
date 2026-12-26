@@ -1,0 +1,38 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: ffmpeg, clang and card font
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg clang fonts-dejavu-core
+      - name: install Blood 0.0.23
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood --version
+      - run: blood check
+      - run: blood test
+      - run: blood build talkmaster.main -o talkmaster
+      - name: smoke
+        run: |
+          ./talkmaster --version
+          ./talkmaster check examples/hello/episode.xml
+          ./talkmaster bom examples/hello/episode.xml --json > /tmp/bom.json
+          python3 -m json.tool /tmp/bom.json > /dev/null
+          ./talkmaster render examples/hello/episode.xml --tts silent --out "$PWD/build"
+          test -s build/out.wav
+          test -s build/out.wav.cues.json
+          python3 -m json.tool build/out.wav.cues.json > /dev/null
+          ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 build/out.wav

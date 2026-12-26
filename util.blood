@@ -1,0 +1,216 @@
+namespace talkmaster
+
+pub fn char_count(s: str) -> u64 {
+    std.text.char_count(s)
+}
+
+pub fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+/// Split on ASCII whitespace, dropping empty pieces.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = s
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if is_space_byte(b[i]) {
+            if i > start { out.push(s[start..i].clone()) }
+            let j = i + 1
+            while j < b.len() && is_space_byte(b[j]) { j += 1 }
+            start = j
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    if start < b.len() { out.push(s[start..b.len()].clone()) }
+    out
+}
+
+/// Collapse whitespace runs into single spaces, like Rust's split_whitespace().join(" ").
+pub fn normalize_ws(s: str) -> str {
+    let ws = words(s)
+    let out: str = ""
+    for i in 0..ws.len() {
+        if i > 0 { out.push(" ") }
+        out.push(ws[i])
+    }
+    out
+}
+
+pub fn trim_ascii(s: str) -> str {
+    s.trim()
+}
+
+pub fn usplit_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = s
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\n' {
+            let end = i
+            if end > start && b[end - 1] == '\r' { end -= 1 }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start <= b.len() {
+        let end = b.len()
+        if end > start && b[end - 1] == '\r' { end -= 1 }
+        if start < b.len() || out.len() == 0 { out.push(s[start..end].clone()) }
+    }
+    out
+}
+
+/// Format a non-negative integer with at least `width` digits, zero padded.
+pub fn pad_u64(n: u64, width: u64) -> str {
+    let digits: str = "$n"
+    let out: str = ""
+    let pad = if width > digits.len() { width - digits.len() } else { 0 }
+    for _ in 0..pad { out.push("0") }
+    out.push(digits)
+    out
+}
+
+pub fn pow10(n: u64) -> f64 {
+    let x: f64 = 1.0
+    for _ in 0..n { x *= 10.0 }
+    x
+}
+
+/// Fixed-point decimal formatting with rounding (half away from zero).
+pub fn fmt_fixed(v: f64, decimals: u64) -> str {
+    let scale = pow10(decimals)
+    let neg = v < 0.0
+    let scaled = (std.f64.abs(v) * scale).round()
+    let total = scaled.to_u64()
+    let unit = pow10(decimals).to_u64()
+    let whole = total / unit
+    let frac = total % unit
+    let out: str = ""
+    if neg && total > 0 { out.push("-") }
+    out.push("$whole")
+    if decimals > 0 {
+        out.push(".")
+        out.push(pad_u64(frac, decimals))
+    }
+    out
+}
+
+/// Compact decimal for JSON numbers (up to six fractional digits, no trailing zeros).
+pub fn fmt_json_f64(v: f64) -> str {
+    let s = fmt_fixed(v, 6)
+    if !s.contains(".") { return s }
+    let end = s.len()
+    while end > 0 && std.text.byte(s, end - 1) == '0' { end -= 1 }
+    if end > 0 && std.text.byte(s, end - 1) == '.' { end -= 1 }
+    let out = s[0..end].clone()
+    if out == "-0" { return "0" }
+    out
+}
+
+pub fn round_u64(v: f64) -> u64 {
+    if v <= 0.0 { return 0 }
+    let r = v.round()
+    if r >= 18446744073709551615.0 { return std.u64.MAX }
+    r.to_u64()
+}
+
+pub fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+pub fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn contains_sub(s: str, needle: str) -> bool {
+    s.contains(needle)
+}
+
+pub fn slices(s: str, from: u64, to: u64) -> str {
+    s[from..to]
+}
+
+/// Read a text file, turning std failures into a single user-facing error.
+pub fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        text
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail error("file is missing: $path") }
+            fail error("cannot read $path")
+        },
+        std.Malformed { .. } => fail error("file is not valid UTF-8: $path"),
+    }
+}
+
+pub fn read_document_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail error("document is missing: $path"),
+        std.Malformed { .. } => fail error("document is not valid UTF-8: $path"),
+    }
+}
+
+pub fn read_bytes_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail error("file is missing: $path") }
+            fail error("cannot read $path")
+        },
+    }
+}
+
+pub fn write_text_file(path: str, text: str) -> () needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { .. } => fail error("cannot write $path"),
+    }
+}
+
+pub fn write_bytes_file(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail error("cannot write $path"),
+    }
+}
+
+pub fn make_dir_all(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => fail error("cannot create directory: $path"),
+    }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.stat(path)?
+        info.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn make_dir_ok(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

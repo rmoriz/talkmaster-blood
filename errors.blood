@@ -1,0 +1,10 @@
+namespace talkmaster
+
+/// A user-facing failure with a complete English message.
+pub struct Error {
+    pub message: str,
+}
+
+pub fn error(message: str) -> Error {
+    Error { message: message.clone() }
+}

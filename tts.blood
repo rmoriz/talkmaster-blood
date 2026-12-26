@@ -1,0 +1,420 @@
+namespace talkmaster
+
+pub const GUARD_TOLERANCE: f64 = 0.25
+pub const GUARD_MIN_REFERENCE: u64 = 3
+pub const GUARD_RETRIES: u64 = 2
+pub const DURATION_RETRIES: u64 = 2
+
+pub struct TtsConfig {
+    pub providers: Providers
+    pub provider: Option<str> = .None
+    pub force: bool = false
+    pub jobs: u64 = 4
+    pub voice_guard: bool = true,
+}
+
+pub fn tts_config_new(providers: Providers) -> TtsConfig needs { std.sys.Env } {
+    let jobs: u64 = 4
+    match std.sys.Env.var("TALKMASTER_JOBS") {
+        .Some(v) => {
+            let n = std.num.parse_u64(v.trim()) catch { _ => 4 }
+            if n > 0 { jobs = n }
+        },
+        .None => {}
+    }
+    TtsConfig { providers: providers.clone(), jobs }
+}
+
+pub struct UnitJob {
+    pub key: str
+    pub speaker: str
+    pub text: str
+    pub file: str
+    pub voice: Voice
+    pub style: Option<str>
+    pub speed: f64
+    pub lang: str
+    pub backend: Backend
+    pub cached: bool
+    pub duplicate_of: Option<u64>,
+}
+
+pub struct Outlier {
+    pub speaker: str
+    pub key: str
+    pub pitch: f64
+    pub reference: f64,
+}
+
+pub struct SpeakerPitches {
+    pub speaker: str
+    pub values: Vec<f64>,
+}
+
+pub struct GuardState {
+    pub enabled: bool
+    pub pitches: Vec<SpeakerPitches>
+    pub outliers: Vec<Outlier>,
+}
+
+pub fn cache_dir(root: str) -> str {
+    std.path.join(std.path.join(root, ".talkmaster"), "cache")
+}
+
+pub fn silent_pcm(text: str) -> Vec<u8> {
+    let seconds = clamp_f64(char_count(text).to_f64() * 0.06, 0.4, 600.0)
+    let n = (seconds * TTS_RATE.to_f64() * 2.0).to_u64()
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0..n { out.push(0) }
+    out
+}
+
+pub fn unit_key(text: str, backend: Backend, voice: Voice, style: Option<str>, speed: f64, pitch: f64, lang: str) -> str {
+    let style_s: str = ""
+    let lang_s: str = ""
+    if !(backend.kind is .ElevenLabs) {
+        match style { .Some(s) => style_s = s.clone(), .None => {} }
+        lang_s = lang.clone()
+    }
+    let parts: Vec<str> = []
+    parts.push(text.clone())
+    parts.push(kind_as_str(backend.kind).clone())
+    parts.push(backend.base_url.clone())
+    parts.push(voice.model.clone())
+    parts.push(voice.name.clone())
+    parts.push(style_s)
+    parts.push(lang_s)
+    parts.push(if describes_voice_in_input(voice.model) { "prompt-wav".clone() } else { "catalog-pcm".clone() })
+    parts.push("lang-hint-1".clone())
+    let h = std.crypto.Sha256.new()
+    for part in parts {
+        std.crypto.Sha256.update(mut h, part)
+        let zero: [u8; 1] = [0]
+        std.crypto.Sha256.update(mut h, zero)
+    }
+    let sb = std.f64.to_bits(speed)
+    let sarr: [u8; 8] = [0; 8]
+    for i in 0..8u64 { sarr[7 - i] = (sb >> (i * 8)).to_u8() }
+    std.crypto.Sha256.update(mut h, sarr)
+    let pb = std.f64.to_bits(pitch)
+    let parr: [u8; 8] = [0; 8]
+    for i in 0..8u64 { parr[7 - i] = (pb >> (i * 8)).to_u8() }
+    std.crypto.Sha256.update(mut h, parr)
+    let digest = std.crypto.Sha256.finish(mut h)
+    std.enc.hex_str(digest[0..12])
+}
+
+pub fn duration_bounds(text: str) -> (f64, f64) {
+    let chars: u64 = 0
+    let cps: Vec<u32> = Vec.new()
+    for c in text.chars() {
+        let cp: u32 = c
+        cps.push(cp)
+    }
+    for cp in cps {
+        if !(cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0b || cp == 0x0c || cp == 0x85 || cp == 0xa0) {
+            chars += 1
+        }
+    }
+    let n = (if chars == 0 { 1u64 } else { chars }).to_f64()
+    (fmax(n * 0.045, 0.25), fmax(n * 0.40, 3.0))
+}
+
+pub fn duration_plausible(text: str, seconds: f64) -> bool {
+    let b = duration_bounds(text)
+    seconds >= b.0 && seconds <= b.1
+}
+
+fn first_chars(text: str, n: u64) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count >= n { break }
+        let cp: u32 = c
+        out.push_scalar(cp)
+        count += 1
+    }
+    out
+}
+
+fn synth_unit_bytes(job: UnitJob) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } fails { Error } {
+    match job.backend.kind {
+        .Silent => silent_pcm(job.text),
+        .Apple => apple_synthesize(job.voice.clone(), job.text.clone(), job.file.clone())?,
+        .OpenRouter => openrouter_synthesize(job.backend.clone(), job.voice.clone(), job.text.clone(), job.style.clone(), job.lang.clone(), job.file.clone())?,
+        .OpenAi | .OpenAiCompatible => openai_synthesize(job.backend.clone(), job.voice.clone(), job.text.clone(), job.style.clone(), job.lang.clone(), job.file.clone())?,
+        .Gemini => gemini_synthesize(job.backend.clone(), job.voice.clone(), job.text.clone(), job.style.clone(), job.file.clone())?,
+        .ElevenLabs => elevenlabs_synthesize(job.backend.clone(), job.voice.clone(), job.text.clone(), job.file.clone())?,
+    }
+}
+
+pub fn synthesize_unit(job: UnitJob) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } fails { Error } {
+    let outcome: Result<(), Error> = try {
+        let pcm = synth_unit_bytes(job.clone())?
+        write_wav(job.file.clone(), pcm)?
+    }
+    match outcome {
+        .Ok(_) => (),
+        .Err(Error { message }) => fail error("voice ${job.speaker} · unit ${job.key}: $message"),
+    }
+}
+
+fn guard_judges(guard: GuardState, job: UnitJob) -> bool {
+    guard.enabled && kind_is_network(job.backend.kind)
+}
+
+fn guard_reference(guard: GuardState, speaker: str) -> Option<f64> {
+    for sp in guard.pitches {
+        if sp.speaker == speaker {
+            if sp.values.len() < GUARD_MIN_REFERENCE { return .None }
+            let sorted = sp.values.clone()
+            sorted.sort_by { a, b => f64_total_cmp(a, b) }
+            return .Some(sorted[sorted.len() / 2])
+        }
+    }
+    .None
+}
+
+fn guard_remember(mut guard: GuardState, speaker: str, pitch: f64) {
+    for i in 0..guard.pitches.len() {
+        if guard.pitches[i].speaker == speaker {
+            guard.pitches[i].values.push(pitch)
+            return ()
+        }
+    }
+    guard.pitches.push(SpeakerPitches { speaker: speaker.clone(), values: [pitch] })
+}
+
+fn pitch_off(pitch: f64, reference: f64) -> f64 {
+    std.f64.abs(pitch - reference) / reference
+}
+
+fn guard_agrees(guard: GuardState, job: UnitJob) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let reference = guard_reference(guard, job.speaker)
+    match reference {
+        .None => true,
+        .Some(refv) => match pitch_of(job.file) {
+            .Some(p) => pitch_off(p, refv) <= GUARD_TOLERANCE,
+            .None => true,
+        }
+    }
+}
+
+fn guard_judge(mut guard: GuardState, job: UnitJob) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } fails { Error } {
+    if !guard.enabled || !kind_is_network(job.backend.kind) {
+        return ()
+    }
+    let reference = guard_reference(guard, job.speaker)
+    let Some(refv) = reference else {
+        match pitch_of(job.file) {
+            .Some(p) => guard_remember(mut guard, job.speaker, p),
+            .None => {}
+        }
+        return ()
+    }
+    let Some(best_pitch) = pitch_of(job.file) else { return () }
+    let best = best_pitch
+    let best_off = pitch_off(best, refv)
+    for _ in 0..GUARD_RETRIES {
+        if best_off <= GUARD_TOLERANCE { break }
+        synthesize_unit(job.clone())?
+        let Some(pitch) = pitch_of(job.file) else { break }
+        let off = pitch_off(pitch, refv)
+        if off < best_off {
+            best = pitch
+            best_off = off
+        } else {
+            break
+        }
+    }
+    guard_remember(mut guard, job.speaker, best)
+    if best_off > GUARD_TOLERANCE {
+        guard.outliers.push(Outlier { speaker: job.speaker.clone(), key: job.key.clone(), pitch: best, reference: refv })
+    }
+}
+
+fn synthesize_checked(mut guard: GuardState, job: UnitJob) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } fails { Error } {
+    synthesize_unit(job.clone())?
+    let seconds = wav_duration(job.file)?
+    for _ in 0..DURATION_RETRIES {
+        if duration_plausible(job.text, seconds) { break }
+        synthesize_unit(job.clone())?
+        let again = wav_duration(job.file)?
+        let bounds = duration_bounds(job.text)
+        let min = bounds.0
+        let max = bounds.1
+        let da = if seconds < min { min - seconds } else if seconds > max { seconds - max } else { 0.0 }
+        let db = if again < min { min - again } else if again > max { again - max } else { 0.0 }
+        if db < da { seconds = again } else { break }
+    }
+    if !duration_plausible(job.text, seconds) {
+        let bounds = duration_bounds(job.text)
+        let trunc = first_chars(job.text, 60)
+        fail error("voice ${job.speaker} · unit ${job.key}: ${fmt_fixed(seconds, 2)}s for ${char_count(job.text)} characters (expected ${fmt_fixed(bounds.0, 2)}s to ${fmt_fixed(bounds.1, 2)}s): \"$trunc\"")
+    }
+    guard_judge(mut guard, job)?
+}
+
+fn recheck_cached(mut guard: GuardState, job: UnitJob) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } fails { Error } {
+    let duration: Result<f64, Error> = try { wav_duration(job.file)? }
+    match duration {
+        .Ok(seconds) => {
+            if !duration_plausible(job.text, seconds) {
+                return synthesize_checked(mut guard, job)?
+            }
+        },
+        .Err(_) => {}
+    }
+    if !guard_judges(guard, job) || guard_agrees(guard, job) {
+        match pitch_of(job.file) {
+            .Some(p) => guard_remember(mut guard, job.speaker, p),
+            .None => {}
+        }
+        return ()
+    }
+    synthesize_checked(mut guard, job)?
+}
+
+fn collect_speech_nodes(episode: Episode, idx: u64, mut out: Vec<u64>) {
+    if episode.nodes[idx].kind is .Speech(_) { out.push(idx) }
+    for c in episode.nodes[idx].children {
+        collect_speech_nodes(episode, c, mut out)
+    }
+}
+
+fn add_warning(mut warnings: Vec<str>, note: str) {
+    if !warnings.contains(note) { warnings.push(note.clone()) }
+}
+
+fn apple_voices_to_check(jobs: Vec<UnitJob>) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    for job in jobs {
+        if job.backend.kind is .Apple && !job.cached && job.duplicate_of is .None {
+            if !names.contains(job.voice.name) { names.push(job.voice.name.clone()) }
+        }
+    }
+    names
+}
+
+fn assign_speeches(mut episode: Episode, jobs: Vec<UnitJob>, results: Vec<Option<str>>, speech_nodes: Vec<u64>, spans: Vec<(u64, u64)>) -> () needs { std.sys.Fs } fails { Error } {
+    for si in 0..speech_nodes.len() {
+        let node_idx = speech_nodes[si]
+        let span = spans[si]
+        let start = span.0
+        let len = span.1
+        let files: Vec<str> = Vec.new()
+        let durations: Vec<f64> = Vec.new()
+        for offset in 0..len {
+            let job = jobs[start + offset].clone()
+            let source: u64 = match job.duplicate_of { .Some(s) => s, .None => start + offset }
+            if job.duplicate_of is .None {
+                match results[source] {
+                    .Some(msg) => fail error(msg),
+                    .None => {}
+                }
+            }
+            let file = jobs[source].file.clone()
+            let dur = wav_duration(file.clone())? / clamp_f64(job.speed, 0.5, 2.0)
+            files.push(file)
+            durations.push(dur)
+        }
+        let old_kind = episode.nodes[node_idx].kind.clone()
+        match old_kind {
+            .Speech(sp) => {
+                episode.nodes[node_idx].kind = .Speech(SpeechData {
+                    style: sp.style, priming: sp.priming, speaker: sp.speaker, src: sp.src,
+                    units: sp.units, unit_durations: durations, unit_files: files,
+                })
+            },
+            _ => {}
+        }
+    }
+}
+
+pub fn synthesize_all(mut episode: Episode, root: str, config: TtsConfig, mut warnings: Vec<str>) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } fails { Error } {
+    let cache = cache_dir(root)
+    make_dir_all(cache)?
+    let speech_nodes: Vec<u64> = Vec.new()
+    collect_speech_nodes(episode, episode.timeline_root, mut speech_nodes)
+    let jobs: Vec<UnitJob> = Vec.new()
+    let spans: Vec<(u64, u64)> = Vec.new()
+    let seen: Vec<(str, u64)> = Vec.new()
+    for sni in speech_nodes {
+        let sp = match episode.nodes[sni].kind.clone() {
+            .Speech(x) => x,
+            _ => continue,
+        }
+        let vi = match voice_index(episode, sp.speaker) { .Some(v) => v, .None => fail error("unknown voice: ${sp.speaker}") }
+        let voice = episode.voices[vi].clone()
+        let style: Option<str> = sp.style.style.clone()
+        if style is .None { style = voice.style.clone() }
+        let speed = sp.style.speed
+        if speed is .None { speed = voice.speed }
+        let spd = match speed { .Some(v) => v, .None => 1.0 }
+        let pitch = sp.style.pitch
+        if pitch is .None { pitch = voice.pitch }
+        let pt = match pitch { .Some(v) => v, .None => 0.0 }
+        let lang = sp.style.lang.clone()
+        if lang is .None { lang = voice.lang.clone() }
+        let lang_v = match lang { .Some(v) => v, .None => episode.lang.clone() }
+        if spd != 1.0 && !(spd >= 0.5 && spd <= 2.0) {
+            add_warning(mut warnings, "speed $spd is clamped to 0.5..2")
+        }
+        if pt != 0.0 {
+            add_warning(mut warnings, "pitch is not implemented yet")
+        }
+        let provider = match config.provider { .Some(p) => p.clone(), .None => voice.provider.clone() }
+        let backend = providers_resolve(config.providers, provider) catch {
+            Error { message } => fail error("voice ${sp.speaker} with provider: $message"),
+        }
+        let start = jobs.len()
+        for unit in sp.units {
+            let key = unit_key(unit.text, backend.clone(), voice.clone(), style.clone(), spd, pt, lang_v)
+            let file = std.path.join(cache, "$key.wav")
+            let duplicate_of: Option<u64> = .None
+            for k in 0..seen.len() {
+                if seen[k].0 == key { duplicate_of = .Some(seen[k].1); break }
+            }
+            if duplicate_of is .None { seen.push((key.clone(), jobs.len())) }
+            let cached = duplicate_of is .None && !config.force && file_exists(file)
+            jobs.push(UnitJob {
+                key, speaker: sp.speaker.clone(), text: unit.text.clone(), file,
+                voice: voice.clone(), style: style.clone(), speed: spd, lang: lang_v.clone(),
+                backend: backend.clone(), cached, duplicate_of,
+            })
+        }
+        spans.push((start, jobs.len() - start))
+    }
+    ensure_voices(apple_voices_to_check(jobs.clone()))?
+    let guard = GuardState { enabled: config.voice_guard, pitches: [], outliers: [] }
+    let results: Vec<Option<str>> = Vec.new()
+    for _ in 0..jobs.len() { results.push(.None) }
+    for i in 0..jobs.len() {
+        if jobs[i].duplicate_of is .Some(_) { continue }
+        let outcome: Result<(), Error> = if jobs[i].cached {
+            try { recheck_cached(mut guard, jobs[i].clone())? }
+        } else {
+            try { synthesize_checked(mut guard, jobs[i].clone())? }
+        }
+        match outcome {
+            .Ok(_) => {}
+            .Err(Error { message }) => { results[i] = .Some(message) }
+        }
+    }
+    assign_speeches(mut episode, jobs, results, speech_nodes, spans)?
+    for o in guard.outliers {
+        warnings.push("voice of ${o.speaker} drifts at ${o.key}: ${round_u64(o.pitch)} Hz instead of ${round_u64(o.reference)} Hz")
+    }
+}
+
+pub fn prepare_all_speeches(mut episode: Episode, root: str, mut warnings: Vec<str>) -> () needs { std.sys.Fs } fails { Error } {
+    for i in 0..episode.nodes.len() {
+        if !(episode.nodes[i].kind is .Speech(_)) { continue }
+        let sp = match episode.nodes[i].kind.clone() {
+            .Speech(x) => x,
+            _ => continue,
+        }
+        let updated = prepare_speech(episode, move sp, root.clone(), mut warnings)?
+        episode.nodes[i].kind = .Speech(updated)
+    }
+}

@@ -1,0 +1,159 @@
+namespace talkmaster
+
+pub struct BomEntry {
+    pub kind: str
+    pub context: str
+    pub file: str
+    pub credit: Option<str> = .None
+    pub copyright: Option<str> = .None
+    pub source: Option<str> = .None
+    pub prompt: Option<str> = .None
+    pub model: Option<str> = .None,
+}
+
+fn opt_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(v) => .Some(v.clone()),
+        .None => match b { .Some(v) => .Some(v.clone()), .None => .None },
+    }
+}
+
+pub fn bom_build(episode: Episode) -> Vec<BomEntry> {
+    let entries: Vec<BomEntry> = Vec.new()
+    if episode.show.artwork is .Some(file) {
+        let f = match episode.show.artwork { .Some(v) => v.clone(), .None => "" }
+        let variant = artwork_parse(f)
+        let context = match variant {
+            .Some(.Card) => "show · generated card",
+            .Some(.Auto) => "show · generated",
+            .None => "show",
+        }
+        let prompt: Option<str> = match variant {
+            .Some(.Auto) => episode.show.artwork_prompt.clone(),
+            _ => .None,
+        }
+        let model: Option<str> = match variant {
+            .Some(.Auto) => model_label(episode.show),
+            _ => .None,
+        }
+        entries.push(BomEntry {
+            kind: "artwork",
+            context: context.clone(),
+            file: f,
+            credit: episode.show.artwork_credit.clone(),
+            copyright: episode.show.artwork_copyright.clone(),
+            source: episode.show.artwork_source.clone(),
+            prompt,
+            model,
+        })
+    }
+    for pool in episode.pools {
+        for item in pool.items {
+            entries.push(BomEntry {
+                kind: "sound",
+                context: "pool ${pool.id}",
+                file: item.src.clone(),
+                credit: opt_or(item.credit, pool.credit),
+                copyright: opt_or(item.copyright, pool.copyright),
+                source: opt_or(item.source, pool.source),
+                prompt: .None,
+                model: .None,
+            })
+        }
+    }
+    bom_walk(episode, episode.timeline_root, mut entries)
+    entries
+}
+
+fn bom_walk(episode: Episode, idx: u64, mut entries: Vec<BomEntry>) {
+    let node = episode.nodes[idx]
+    match node.kind {
+        .Audio(a) => {
+            let kind = match a.role { .Voice => "voice", .Music => "music", .Sfx => "sfx" }
+            entries.push(BomEntry {
+                kind, context: "timeline", file: a.src.clone(),
+                credit: a.credit.clone(), copyright: a.copyright.clone(), source: a.source.clone(),
+                prompt: .None, model: .None,
+            })
+        },
+        .Bed(b) => {
+            entries.push(BomEntry {
+                kind: "bed", context: "timeline", file: b.src.clone(),
+                credit: b.credit.clone(), copyright: b.copyright.clone(), source: b.source.clone(),
+                prompt: .None, model: .None,
+            })
+        },
+        .Chapter(ch) => {
+            if ch.img is .Some(_) {
+                let img = match ch.img { .Some(v) => v.clone(), .None => "" }
+                entries.push(BomEntry {
+                    kind: "chapter-image", context: ch.title.clone(), file: img,
+                    credit: ch.img_credit.clone(), copyright: ch.img_copyright.clone(), source: ch.img_source.clone(),
+                    prompt: .None, model: .None,
+                })
+            }
+        },
+        _ => {}
+    }
+    for c in node.children {
+        bom_walk(episode, c, mut entries)
+    }
+}
+
+pub fn bom_escape(value: str) -> str {
+    value.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+}
+
+pub fn bom_markdown(entries: Vec<BomEntry>) -> str {
+    let out: str = "| Kind | Where | File | Credit | Copyright | Source | Prompt | Model |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+    for e in entries {
+        let credit = match e.credit { .Some(v) => v, .None => "" }
+        let copyright = match e.copyright { .Some(v) => v, .None => "" }
+        let source = match e.source { .Some(v) => v, .None => "" }
+        let prompt = match e.prompt { .Some(v) => v, .None => "" }
+        let model = match e.model { .Some(v) => v, .None => "" }
+        out.push("| ${e.kind} | ${bom_escape(e.context)} | `${bom_escape(e.file)}` | ${bom_escape(credit)} | ${bom_escape(copyright)} | ${bom_escape(source)} | ${bom_escape(prompt)} | ${bom_escape(model)} |\n")
+    }
+    out
+}
+
+fn bom_json_entry(e: BomEntry) -> str {
+    let out: str = "{\n"
+    out.push("    \"kind\": \"${json_escape(e.kind)}\",\n")
+    out.push("    \"context\": \"${json_escape(e.context)}\",\n")
+    out.push("    \"file\": \"${json_escape(e.file)}\"")
+    if e.credit is .Some(v) {
+        let s = match e.credit { .Some(x) => x, .None => "" }
+        out.push(",\n    \"credit\": \"${json_escape(s)}\"")
+    }
+    if e.copyright is .Some(v) {
+        let s = match e.copyright { .Some(x) => x, .None => "" }
+        out.push(",\n    \"copyright\": \"${json_escape(s)}\"")
+    }
+    if e.source is .Some(v) {
+        let s = match e.source { .Some(x) => x, .None => "" }
+        out.push(",\n    \"source\": \"${json_escape(s)}\"")
+    }
+    if e.prompt is .Some(v) {
+        let s = match e.prompt { .Some(x) => x, .None => "" }
+        out.push(",\n    \"prompt\": \"${json_escape(s)}\"")
+    }
+    if e.model is .Some(v) {
+        let s = match e.model { .Some(x) => x, .None => "" }
+        out.push(",\n    \"model\": \"${json_escape(s)}\"")
+    }
+    out.push("\n  }")
+    out
+}
+
+pub fn bom_json(entries: Vec<BomEntry>) -> str {
+    if entries.len() == 0 { return "[]" }
+    let out: str = "[\n"
+    for i in 0..entries.len() {
+        if i > 0 { out.push(",\n") }
+        out.push("  ")
+        out.push(bom_json_entry(entries[i].clone()))
+    }
+    out.push("\n]")
+    out
+}

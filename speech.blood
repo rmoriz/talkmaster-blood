@@ -1,0 +1,277 @@
+namespace talkmaster
+
+pub struct RuleSub { pub re: regex.Matcher, pub hole: str }
+pub struct RuleRule { pub re: regex.Matcher, pub replace: str }
+pub struct RuleSayAs { pub interpret: str }
+
+pub enum CompiledRule {
+    Sub(RuleSub),
+    Rule(RuleRule),
+    SayAs(RuleSayAs),
+}
+
+pub struct CompiledLayer {
+    pub lang: Option<str>,
+    pub rules: Vec<CompiledRule>,
+}
+
+pub struct CompiledConflict {
+    pub a: regex.Matcher,
+    pub b: regex.Matcher,
+    pub a_src: str,
+    pub b_src: str,
+    pub action: Option<PrimingMode>,
+}
+
+pub struct Rules {
+    pub layers: Vec<CompiledLayer>,
+    pub conflicts: Vec<CompiledConflict>,
+    pub episode_priming: PrimingMode,
+    pub block_mode: Option<PrimingMode>,
+}
+
+/// Replace every match of `re` in `hay` with the expanded template `tpl`.
+pub fn regex_replace_all(re: regex.Matcher, hay: str, tpl: str) -> str {
+    let caps = regex.Matcher.captures_all(re, hay)
+    if caps.len() == 0 { return hay.clone() }
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = hay
+    let pos: u64 = 0
+    for c in move caps {
+        let span = regex.Captures.group(c, 0)
+        match span {
+            .Some(sp) => {
+                if sp.0 < pos { continue }
+                if sp.0 > pos { out.push_bytes(b[pos..sp.0]) }
+                let expanded = regex.expand_template(tpl, b, c)
+                out.push_bytes(expanded.view_of())
+                pos = sp.1
+            },
+            .None => {}
+        }
+    }
+    if pos < b.len() { out.push_bytes(b[pos..b.len()]) }
+    out.to_str() ?? ""
+}
+
+pub fn rules_compile(episode: Episode) -> Rules fails { Error } {
+    let layers: Vec<CompiledLayer> = Vec.new()
+    for layer in episode.pronunciation {
+        let rules: Vec<CompiledRule> = Vec.new()
+        for rule in layer.rules {
+            match rule {
+                .Sub(sub) => {
+                    let pattern = "(?i)(^|[^\\p{L}\\p{N}_])(${regex_escape(sub.wrong)})([^\\p{L}\\p{N}_]|$)"
+                    let re = compile_regex(pattern, false)?
+                    let hole = "$${1}${sub.say}$${3}"
+                    rules.push(.Sub(RuleSub { re, hole }))
+                },
+                .Rule(r) => {
+                    let re = compile_regex(r.pattern, r.flags.contains("i"))?
+                    rules.push(.Rule(RuleRule { re, replace: r.replace.clone() }))
+                },
+                .SayAs(s) => {
+                    rules.push(.SayAs(RuleSayAs { interpret: s.interpret.clone() }))
+                },
+                .Protect(_) => {}
+            }
+        }
+        layers.push(CompiledLayer { lang: layer.lang, rules })
+    }
+    let conflicts: Vec<CompiledConflict> = Vec.new()
+    let block_mode: Option<PrimingMode> = match episode.priming_block {
+        .Some(pb) => {
+            for conflict in pb.conflicts {
+                let a = try {
+                    regex.Matcher.compile(conflict.a, regex.CompileOptions {})?
+                } catch {
+                    _ => fail error("conflict pattern is invalid: ${conflict.a}"),
+                }
+                let b = try {
+                    regex.Matcher.compile(conflict.b, regex.CompileOptions {})?
+                } catch {
+                    _ => fail error("conflict pattern is invalid: ${conflict.b}"),
+                }
+                conflicts.push(CompiledConflict {
+                    a, b, a_src: conflict.a.clone(), b_src: conflict.b.clone(), action: conflict.action,
+                })
+            }
+            pb.mode
+        },
+        .None => .None,
+    }
+    Rules { layers, conflicts, episode_priming: episode.priming, block_mode }
+}
+
+pub fn rules_pronounce(rules: Rules, lang: str, text: str, mut warned: Vec<str>) -> str {
+    let out = text.clone()
+    for layer in rules.layers {
+        let matches_lang = true
+        if layer.lang is .Some(ll) {
+            let lv = match layer.lang { .Some(v) => v, .None => "" }
+            if lv != lang { matches_lang = false }
+        }
+        if !matches_lang { continue }
+        for rule in layer.rules {
+            match rule {
+                .Sub(sub) => out = regex_replace_all(sub.re, out, sub.hole),
+                .Rule(r) => out = regex_replace_all(r.re, out, r.replace),
+                .SayAs(s) => {
+                    let note = "say-as is not implemented yet: ${s.interpret}"
+                    if !warned.contains(note) { warned.push(note.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn conflict_active(c: CompiledConflict, text: str) -> bool {
+    regex.is_match(c.a, text) && regex.is_match(c.b, text)
+}
+
+fn has_conflict(rules: Rules, text: str) -> bool {
+    for c in rules.conflicts {
+        if conflict_active(c, text) { return true }
+    }
+    false
+}
+
+pub fn rules_mode_for(rules: Rules, speech_priming: Option<PrimingMode>, text: str) -> PrimingMode fails { Error } {
+    for c in rules.conflicts {
+        if conflict_active(c, text) {
+            let mode: PrimingMode = match c.action {
+                .Some(m) => m,
+                .None => match speech_priming {
+                    .Some(m) => m,
+                    .None => match rules.block_mode {
+                        .Some(m) => m,
+                        .None => rules.episode_priming,
+                    },
+                },
+            }
+            match mode {
+                .Off => {}
+                .Error => fail error("priming conflict: \"${c.a_src}\" and \"${c.b_src}\" share a synthesis unit"),
+                .Split => return .Split,
+            }
+        }
+    }
+    .Off
+}
+
+pub fn rules_split_conflicts(rules: Rules, text: str) -> Vec<str> fails { Error } {
+    let sents = sentences(text)
+    let chunks: Vec<str> = Vec.new()
+    let current: str = ""
+    for sentence in move sents {
+        if has_conflict(rules, sentence) {
+            fail error("priming conflict within a sentence: $sentence")
+        }
+        let candidate = if current.len() == 0 { sentence.clone() } else { "$current $sentence" }
+        if current.len() > 0 && has_conflict(rules, candidate) {
+            chunks.push(current.clone())
+            current = sentence.clone()
+        } else {
+            current = candidate
+        }
+    }
+    if current.len() > 0 { chunks.push(current) }
+    chunks
+}
+
+/// Split after '.', '!', '?' followed by whitespace (simple sentence splitter).
+pub fn sentences(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cps: Vec<u32> = Vec.new()
+    for c in text.chars() {
+        let cp: u32 = c
+        cps.push(cp)
+    }
+    let current: str = ""
+    let i: u64 = 0
+    while i < cps.len() {
+        let c = cps[i]
+        current.push_scalar(c)
+        if c == '.' || c == '!' || c == '?' {
+            if i + 1 < cps.len() {
+                let n = cps[i + 1]
+                let ws = n == ' ' || n == '\t' || n == '\n' || n == '\r' || n == 0x0b || n == 0x0c || n == 0x85 || n == 0xa0
+                if ws {
+                    let t = current.trim()
+                    if t.len() > 0 { out.push(t.clone()) }
+                    current = ""
+                }
+            }
+        }
+        i += 1
+    }
+    let t = current.trim()
+    if t.len() > 0 { out.push(t.clone()) }
+    if out.len() == 0 {
+        out.push(text.trim().clone())
+    }
+    out
+}
+
+/// Run pronunciation and priming splits over one speech block.
+pub fn prepare_speech(episode: Episode, move speech: SpeechData, root: str, mut warned: Vec<str>) -> SpeechData needs { std.sys.Fs } fails { Error } {
+    let sp = speech
+    if sp.src is .Some(src) {
+        let srcv = match sp.src { .Some(v) => v, .None => "" }
+        let path = std.path.join(root, srcv)
+        let text = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail error("text file is missing: $srcv"),
+            std.Malformed { .. } => fail error("text file is not valid UTF-8: $srcv"),
+        }
+        let fixed: str = ""
+        let u: Vec<Unit> = Vec.new()
+        if text.len() > 0 {
+            fixed = text.clone()
+            u.push(Unit { text: text.trim().clone(), gap_after: 0.0 })
+        }
+        sp.units = u
+    }
+
+    let lang: str = episode.lang.clone()
+    if sp.style.lang is .Some(l) {
+        lang = match sp.style.lang { .Some(v) => v.clone(), .None => "" }
+    } else {
+        match voice_index(episode, sp.speaker) {
+            .Some(vi) => {
+                if episode.voices[vi].lang is .Some(l) {
+                    lang = match episode.voices[vi].lang { .Some(v) => v.clone(), .None => "" }
+                }
+            },
+            .None => {}
+        }
+    }
+
+    let rules = rules_compile(episode)?
+    let units: Vec<Unit> = Vec.new()
+    let old_units = sp.units
+    for unit in move old_units {
+        let text = rules_pronounce(rules, lang, unit.text, mut warned)
+        let mode = rules_mode_for(rules, sp.priming, text)?
+        match mode {
+            .Off | .Error => {
+                units.push(Unit { text, gap_after: unit.gap_after })
+            },
+            .Split => {
+                let chunks = rules_split_conflicts(rules, text)?
+                let last = if chunks.len() > 0 { chunks.len() - 1 } else { 0 }
+                let index: u64 = 0
+                for chunk in move chunks {
+                    let gap = if index == last { unit.gap_after } else { SPLICE_GAP }
+                    units.push(Unit { text: chunk, gap_after: gap })
+                    index += 1
+                }
+            }
+        }
+    }
+    if units.len() == 0 { fail error("speech is empty after pronunciation") }
+    sp.units = units
+    sp
+}

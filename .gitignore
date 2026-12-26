@@ -1,0 +1,10 @@
+/.blood/
+/.talkmaster/
+/build/
+/target/
+talkmaster
+*.swp
+.DS_Store
+examples/*/.talkmaster/
+examples/*/out.*
+examples/*/video.mp4

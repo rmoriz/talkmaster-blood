@@ -1,0 +1,138 @@
+namespace talkmaster
+
+test "builtin openai resolves without reading the key" {
+    provide { std.sys.Env.Test } {
+        let ps = providers_default()
+        let backend = providers_resolve(ps, "openai")?
+        assert backend.kind is .OpenAi
+        assert backend.base_url == "https://api.openai.com/v1"
+        let r: Result<Option<(str, str)>, Error> = try { backend_auth_header(backend)? }
+        let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+        assert msg.contains("(provider openai)")
+    }
+}
+
+test "config entry beats the environment and expands" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LOCAL_BASE", "http://127.0.0.1:9000/v1/")
+        std.sys.Env.Test.set("TALKMASTER_TTS_ENDPOINT", "http://wrong.example/v1")
+        let text = r#"
+[providers.local]
+kind = "openai-compatible"
+base_url = "${LOCAL_BASE}"
+api_key_env = "LOCAL_KEY"
+"#
+        let ps = providers_from_toml(text)?
+        let backend = providers_resolve(ps, "local")?
+        assert backend.base_url == "http://127.0.0.1:9000/v1"
+        let k = match backend.key { .Env(names) => names[0].clone(), _ => "" }
+        assert k == "LOCAL_KEY"
+    }
+}
+
+test "per-kind environment beats the global override" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("OPENAI_BASE_URL", "http://a.example/v1")
+        std.sys.Env.Test.set("TALKMASTER_TTS_ENDPOINT", "http://b.example/v1")
+        let backend = providers_resolve(providers_default(), "openai")?
+        assert backend.base_url == "http://a.example/v1"
+    }
+}
+
+test "legacy full endpoint is reduced to its base" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TALKMASTER_TTS_ENDPOINT", "https://openrouter.ai/api/v1/audio/speech")
+        let backend = providers_resolve(providers_default(), "openrouter")?
+        assert backend.base_url == "https://openrouter.ai/api/v1"
+        assert backend_endpoint(backend, "m") == "https://openrouter.ai/api/v1/audio/speech"
+    }
+}
+
+test "compatible needs a base and an unkeyed server sends no auth" {
+    provide { std.sys.Env.Test } {
+        let r: Result<Backend, Error> = try { providers_resolve(providers_default(), "openai-compatible")? }
+        let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+        assert msg.contains("TALKMASTER_TTS_ENDPOINT")
+
+        std.sys.Env.Test.set("TALKMASTER_TTS_ENDPOINT", "http://127.0.0.1:9000/v1")
+        let backend = providers_resolve(providers_default(), "openai-compatible")?
+        assert backend_auth_header(backend)? is .None
+    }
+}
+
+test "gemini uses its own base and header" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GOOGLE_API_KEY", "k")
+        let backend = providers_resolve(providers_default(), "gemini")?
+        assert backend.base_url == "https://generativelanguage.googleapis.com/v1beta"
+        assert backend_endpoint(backend.clone(), "gemini-3.8-flash-tts") == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent"
+        let header = backend_auth_header(backend)?
+        let pair: (str, str) = match header { .Some(v) => v, .None => ("", "") }
+        assert pair.0 == "x-goog-api-key"
+        assert pair.1 == "k"
+    }
+}
+
+test "unknown provider and bad config fields are errors" {
+    provide { std.sys.Env.Test } {
+        let r: Result<Backend, Error> = try { providers_resolve(providers_default(), "openaii")? }
+        let text = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+        assert text.contains("openaii")
+        assert text.contains("talkmaster.toml")
+
+        let r1: Result<Providers, Error> = try { providers_from_toml("[providers.x]\nkind = \"openai\"\nbaseurl = \"x\"\n")? }
+        assert r1 is .Err(_)
+        let r2: Result<Providers, Error> = try { providers_from_toml("[providers.x]\nkind = \"claude\"\n")? }
+        assert r2 is .Err(_)
+    }
+}
+
+test "an entry shadows a builtin name and literal keys stay deferred" {
+    provide { std.sys.Env.Test } {
+        let text = r#"
+[providers.openai]
+kind = "openai"
+base_url = "http://127.0.0.1:9000/v1"
+api_key = "local-key"
+"#
+        let ps = providers_from_toml(text)?
+        let backend = providers_resolve(ps, "openai")?
+        assert backend.base_url == "http://127.0.0.1:9000/v1"
+        let header = backend_auth_header(backend)?
+        let pair: (str, str) = match header { .Some(v) => v, .None => ("", "") }
+        assert pair.0 == "Authorization"
+        assert pair.1 == "Bearer local-key"
+
+        let cloud = r#"
+[providers.cloud]
+kind = "openai"
+api_key = "${OPENAI_API_KEY}"
+"#
+        let ps2 = providers_from_toml(cloud)?
+        let b2 = providers_resolve(ps2, "cloud")?
+        let r: Result<Option<(str, str)>, Error> = try { backend_auth_header(b2)? }
+        let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+        assert msg.contains("OPENAI_API_KEY")
+    }
+}
+
+test "kind answers without resolving and entries can select apple" {
+    provide { std.sys.Env.Test } {
+        let ps = providers_from_toml("[providers.house]\nkind = \"gemini\"\n[providers.studio]\nkind = \"apple\"\n")?
+        assert providers_kind(ps, "house") is .Some(.Gemini)
+        assert providers_kind(ps, "openai") is .Some(.OpenAi)
+        assert providers_kind(ps, "nope") is .None
+        let studio = providers_resolve(ps, "studio")?
+        assert studio.kind is .Apple
+        assert studio.base_url == ""
+    }
+}
+
+test "language directives and instructions" {
+    assert language_instructions(.None, "de-DE") == .Some("Sprich Deutsch.")
+    assert language_instructions(.Some("warm"), "de") == .Some("warm Sprich Deutsch.")
+    assert language_instructions(.Some("warm"), "xx") == .Some("warm")
+    assert language_instructions(.None, "xx") is .None
+    assert primary_language("de-DE") == .Some("de")
+    assert primary_language("") is .None
+}

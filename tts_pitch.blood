@@ -1,0 +1,165 @@
+namespace talkmaster
+
+pub fn with_extension(file: str, ext: str) -> str {
+    let b: [u8] = file
+    let dot: u64 = std.u64.MAX
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' { break }
+        if b[i] == '.' { dot = i; break }
+    }
+    if dot == std.u64.MAX { return "$file.$ext" }
+    "${file[0..dot]}.$ext"
+}
+
+pub fn wav_duration(file: str) -> f64 needs { std.sys.Fs } fails { Error } {
+    let bytes = read_bytes_file(file) catch {
+        _ => fail error("WAV is missing: $file"),
+    }
+    let data = if bytes.len() > 44 { bytes.len() - 44 } else { 0 }
+    data.to_f64() / 2.0 / TTS_RATE.to_f64()
+}
+
+pub fn write_wav(file: str, pcm: Vec<u8>) -> () needs { std.sys.Fs } fails { Error } {
+    let pitch_file = with_extension(file, "pitch")
+    try { std.sys.Fs.remove(pitch_file)? } catch { std.sys.IoError { .. } => {} }
+    let b = std.bytes.Bytes.with_capacity(44 + pcm.len())
+    let data_len = pcm.len().to_u32()
+    b.push_str("RIFF")
+    b.push_u32_le(36 + data_len)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(TTS_RATE)
+    b.push_u32_le(TTS_RATE * 2)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    b.push_bytes(pcm)
+    let bytes = std.bytes.Bytes.into_vec(b)
+    write_bytes_file(file, bytes)?
+}
+
+pub fn f64_total_cmp(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Median fundamental frequency in Hz over voiced frames, from a WAV file.
+pub fn voice_pitch(file: str, expected: Option<f64>) -> Option<f64> needs { std.sys.Fs, std.sys.Process } {
+    let RATE: f64 = 16000.0
+    let WINDOW: u64 = 640
+    let HOP: u64 = 320
+    let FLOOR: f64 = 500.0
+    let temp = "${file}.pitch.pcm"
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, file)
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "s16le")
+    std.sys.arg(mut cmd, "-ac")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "-ar")
+    std.sys.arg(mut cmd, "16000")
+    std.sys.arg(mut cmd, temp)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
+    if !(out.status is .Code { code: 0 }) {
+        return .None
+    }
+    let bytes = read_bytes_file(temp) catch { _ => return .None }
+    try { std.sys.Fs.remove(temp)? } catch { std.sys.IoError { .. } => {} }
+    if bytes.len() < 2 { return .None }
+    let n_samples = bytes.len() / 2
+    let samples: Vec<f64> = Vec.new()
+    for i in 0..n_samples {
+        let lo = bytes[i * 2].to_u64()
+        let hi = bytes[i * 2 + 1].to_u64()
+        let raw = lo | (hi << 8)
+        let signed: i16 = if raw >= 32768 { (raw - 65536).to_i16() } else { raw.to_i16() }
+        samples.push(signed.to_f64())
+    }
+    if samples.len() < WINDOW { return .None }
+    let pitches: Vec<f64> = Vec.new()
+    let start: u64 = 0
+    while start + WINDOW <= samples.len() {
+        let voiced = false
+        for j in 0..WINDOW {
+            if std.f64.abs(samples[start + j]) >= FLOOR { voiced = true; break }
+        }
+        if voiced {
+            let best: f64 = 0.0
+            let scores: Vec<(u64, f64)> = Vec.new()
+            for candidate in 40..320u64 {
+                let len = WINDOW - candidate
+                let dot: f64 = 0.0
+                let left: f64 = 0.0
+                let right: f64 = 0.0
+                for index in 0..len {
+                    let a = samples[start + index]
+                    let b = samples[start + index + candidate]
+                    dot += a * b
+                    left += a * a
+                    right += b * b
+                }
+                let norm = std.f64.sqrt(left * right)
+                let score = if norm > 0.0 { dot / norm } else { 0.0 }
+                if score > best { best = score }
+                scores.push((candidate, score))
+            }
+            if best >= 0.5 {
+                let chosen: Option<f64> = .None
+                for s in scores {
+                    if s.1 >= best - 0.02 && s.1 >= 0.5 {
+                        let pitch = RATE / s.0.to_f64()
+                        match chosen {
+                            .None => chosen = .Some(pitch),
+                            .Some(cur) => {
+                                match expected {
+                                    .Some(exp) => {
+                                        if std.f64.abs(pitch - exp) < std.f64.abs(cur - exp) { chosen = .Some(pitch) }
+                                    },
+                                    .None => {
+                                        if pitch > cur { chosen = .Some(pitch) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if chosen is .Some(p) {
+                    let pv = match chosen { .Some(v) => v, .None => 0.0 }
+                    pitches.push(pv)
+                }
+            }
+        }
+        start += HOP
+    }
+    if pitches.len() < 3 { return .None }
+    pitches.sort_by { a, b => f64_total_cmp(a, b) }
+    .Some(pitches[pitches.len() / 2])
+}
+
+/// Measured pitch cached in a sidecar next to the WAV.
+pub fn pitch_of(file: str) -> Option<f64> needs { std.sys.Fs, std.sys.Process } {
+    let sidecar = with_extension(file, "pitch")
+    let text: str = std.sys.Fs.read_text(sidecar) catch { _ => "" }
+    if text.trim().len() > 0 {
+        let parsed: Result<f64, std.Malformed> = try { std.num.parse_f64(text.trim())? }
+        match parsed {
+            .Ok(p) => if p > 0.0 { return .Some(p) },
+            .Err(_) => {}
+        }
+    }
+    match voice_pitch(file, .None) {
+        .Some(p) => {
+            let _ = std.sys.Fs.write(sidecar, std.bytes.of_str("$p")) catch { _ => () }
+            .Some(p)
+        },
+        .None => .None,
+    }
+}

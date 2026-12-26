@@ -1,0 +1,230 @@
+namespace talkmaster
+
+const VALIDATE_DOC: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<episode xmlns="urn:podml:1" version="1" date="2026-01-12" lang="en">
+  <show name="Minimal"><artwork src="cover.png"/></show>
+  <voices>
+    <voice id="host" provider="silent" model="m" name="n"/>
+  </voices>
+  <sounds>
+    <pool id="sting" credit="Pool credit" copyright="Pool rights">
+      <audio src="a.wav" role="music"/>
+      <audio src="b.wav" role="music" credit="Item credit"/>
+    </pool>
+  </sounds>
+  <timeline>
+    <seq>
+      <chapter title="One" img="one.png" img-credit="Photo by B"/>
+      <speech speaker="host">Hello.</speech>
+      <separator pool="sting"/>
+    </seq>
+  </timeline>
+  <outputs>
+    <output file="out.mp4" container="mp4" codec="aac" video="1080x1920" chapters="false"/>
+  </outputs>
+</episode>
+"#
+
+fn validate_fixture(doc: str) -> Result<(), Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t = std.test.TempDir.with_prefix("tm-validate") catch { _ => return .Err(error("tempdir")) }
+    defer std.test.TempDir.close_quiet(move t)
+    let root = std.test.TempDir.path(t)
+    std.sys.Fs.write(std.path.join(root, "cover.png"), std.bytes.of_str("not really a png")) catch { _ => return .Err(error("write")) }
+    std.sys.Fs.write(std.path.join(root, "one.png"), std.bytes.of_str("x")) catch { _ => return .Err(error("write")) }
+    std.sys.Fs.write(std.path.join(root, "a.wav"), std.bytes.of_str("x")) catch { _ => return .Err(error("write")) }
+    std.sys.Fs.write(std.path.join(root, "b.wav"), std.bytes.of_str("x")) catch { _ => return .Err(error("write")) }
+    let canonical = std.path.resolve(root) catch { _ => return .Err(error("resolve")) }
+    let episode = parse_episode(doc) catch { Error { message } => return .Err(error(message)) }
+    let outcome: Result<(), Error> = try { validate(episode, canonical, providers_default())? }
+    outcome
+}
+
+test "accepts a video output that falls back to the show artwork" {
+    provide { std.sys.Host } {
+        let r: Result<(), Error> = validate_fixture(VALIDATE_DOC)
+        assert r is .Ok(_)
+    }
+}
+
+test "rejects video on a wav output" {
+    provide { std.sys.Host } {
+        let broken = VALIDATE_DOC.replace(
+            r#"<output file="out.mp4" container="mp4" codec="aac" video="1080x1920" chapters="false"/>"#,
+            r#"<output file="out.wav" container="wav" codec="pcm" video="1080x1920"/>"#,
+        )
+        let r = validate_fixture(broken)
+        let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+        assert msg.contains("video only in mp4")
+    }
+}
+
+test "rejects a video output without any image" {
+    provide { std.sys.Host } {
+        let broken = VALIDATE_DOC.replace("<artwork src=\"cover.png\"/>", "")
+        let r = validate_fixture(broken)
+        let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+        assert msg.contains("video without an image")
+    }
+}
+
+test "generated covers satisfy the video rule without a file" {
+    provide { std.sys.Host } {
+        for artwork in [r#"<artwork src="card"/>"#, r#"<artwork src="auto" prompt="two microphones" model="gpt-image-2.5-flare" provider="openai"/>"#] {
+            let doc = VALIDATE_DOC.replace("<artwork src=\"cover.png\"/>", artwork)
+            let r = validate_fixture(doc)
+            assert r is .Ok(_)
+        }
+    }
+}
+
+test "auto needs prompt, model and provider" {
+    provide { std.sys.Host } {
+        for (art, needle) in [
+            (r#"<artwork src="auto"/>"#, "needs a prompt"),
+            (r#"<artwork src="auto" prompt="x"/>"#, "needs a model"),
+            (r#"<artwork src="auto" prompt="x" model="m"/>"#, "needs a provider"),
+        ] {
+            let doc = VALIDATE_DOC.replace("<artwork src=\"cover.png\"/>", art)
+            let r = validate_fixture(doc)
+            let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+            assert msg.contains(needle)
+        }
+    }
+}
+
+test "card rejects prompt, provider and model and bad colors" {
+    provide { std.sys.Host } {
+        for art in [r#"<artwork src="card" prompt="x"/>"#, r#"<artwork src="card" provider="openai"/>"#, r#"<artwork src="card" model="m"/>"#] {
+            let doc = VALIDATE_DOC.replace("<artwork src=\"cover.png\"/>", art)
+            let r = validate_fixture(doc)
+            let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+            assert msg.contains("card")
+        }
+        for color in ["red", "#12345", "#1234567", "#gggggg", ""] {
+            let art = "<artwork src=\"card\" color=\"$color\"/>"
+            let doc = VALIDATE_DOC.replace("<artwork src=\"cover.png\"/>", art)
+            let r = validate_fixture(doc)
+            let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+            assert msg.contains("#rrggbb")
+        }
+        let good = VALIDATE_DOC.replace("<artwork src=\"cover.png\"/>", r##"<artwork src="card" color="#1D2A35"/>"##)
+        assert validate_fixture(good) is .Ok(_)
+    }
+}
+
+test "an image kind that cannot generate is rejected without a key" {
+    provide { std.sys.Host } {
+        let broken = VALIDATE_DOC.replace("<artwork src=\"cover.png\"/>", r#"<artwork src="auto" prompt="x" provider="silent" model="m"/>"#)
+        let r = validate_fixture(broken)
+        let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+        assert msg.contains("silent")
+        assert msg.contains("cannot generate images")
+    }
+}
+
+test "unknown voices, duplicate ids and bad dates are rejected" {
+    provide { std.sys.Host } {
+        let bad_voice = VALIDATE_DOC.replace("speaker=\"host\">Hello", "speaker=\"ghost\">Hello")
+        let r = validate_fixture(bad_voice)
+        let msg = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+        assert msg.contains("unknown voice")
+
+        let dup = VALIDATE_DOC.replace("<voice id=\"host\"", "<voice id=\"sting\"")
+        let r2 = validate_fixture(dup)
+        let msg2 = match r2 { .Err(Error { message }) => message, .Ok(_) => "" }
+        assert msg2.contains("duplicate id")
+
+        let bad_date = VALIDATE_DOC.replace("date=\"2026-01-12\"", "date=\"2026-02-30\"")
+        let r3 = validate_fixture(bad_date)
+        let msg3 = match r3 { .Err(Error { message }) => message, .Ok(_) => "" }
+        assert msg3.contains("date")
+    }
+}
+
+test "generated covers are reported in the bill of materials" {
+    let auto = VALIDATE_DOC.replace(
+        r#"<artwork src="cover.png"/>"#,
+        r#"<artwork src="auto" prompt="two microphones" model="gpt-image-2.5-flare" provider="openai"/>"#,
+    )
+    let ep = parse_episode(auto)?
+    let entries = bom_build(ep)
+    let artwork = entries[0]
+    assert artwork.kind == "artwork"
+    assert artwork.context.contains("generated")
+    assert artwork.file == "auto"
+    assert artwork.prompt == .Some("two microphones")
+    assert artwork.model == .Some("gpt-image-2.5-flare")
+    let first = entries[1]
+    assert first.file == "a.wav"
+    assert first.credit == .Some("Pool credit")
+    let second = entries[2]
+    assert second.file == "b.wav"
+    assert second.credit == .Some("Item credit")
+    assert second.copyright == .Some("Pool rights")
+    let md = bom_markdown(entries.clone())
+    assert md.contains("| artwork | show · generated |")
+    assert md.contains("chapter-image")
+    let js = bom_json(entries)
+    assert js.contains("\"prompt\": \"two microphones\"")
+}
+
+test "timeline resolves sequences, pauses, anchors and chapters" {
+    provide { std.sys.Host } {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<episode xmlns="urn:podml:1" version="1" date="2026-01-12" lang="en">
+  <show name="T"/>
+  <voices><voice id="host" provider="silent" model="m" name="n"/></voices>
+  <timeline>
+    <seq>
+      <chapter title="Intro"/>
+      <speech id="one" speaker="host">One.</speech>
+      <pause time="500ms"/>
+      <speech id="two" speaker="host" begin="one.end+0.5s">Two.</speech>
+    </seq>
+  </timeline>
+  <outputs><output file="out.wav" container="wav" codec="pcm" chapters="false" artwork="false"/></outputs>
+</episode>
+"#
+        let ep = parse_episode(doc)?
+        // Inject synthetic synthesis results for both speeches.
+        for i in 0..ep.nodes.len() {
+            if ep.nodes[i].kind is .Speech(_) {
+                let sp = match ep.nodes[i].kind.clone() { .Speech(x) => x, _ => continue }
+                let dur = if sp.units[0].text == "One." { 2.0 } else { 1.0 }
+                ep.nodes[i].kind = .Speech(SpeechData {
+                    style: sp.style, priming: sp.priming, speaker: sp.speaker, src: sp.src,
+                    units: sp.units, unit_durations: [dur], unit_files: ["/tmp/fake.wav"],
+                })
+            }
+        }
+        let resolved = resolve_timeline(ep, "/")?
+        assert resolved.clips.len() == 2
+        assert resolved.clips[0].start == 0.0
+        assert resolved.clips[0].duration == 2.0
+        assert resolved.clips[1].start == 2.5
+        assert resolved.duration == 3.5
+        assert resolved.chapters.len() == 1
+        assert resolved.chapters[0].start == 0.0
+        assert resolved.chapters[0].title == "Intro"
+    }
+}
+
+test "card renders a png in the image cache" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("tm-card")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.test.TempDir.path(t)
+        let dir = std.path.join(root, "images")
+        std.sys.Fs.make_dir_all(dir)?
+        let show = Show { name: "Interview: 'talk' 100% \\ done", artwork: .Some("card"), artwork_color: .Some("#1d2a35") }
+        let path = card_generate(show, root, dir, 61.0, false)?
+        let bytes = std.sys.Fs.read(path)?
+        assert bytes.len() > 1000
+        assert bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4e && bytes[3] == 0x47
+        // a second call reuses the cache unless forced
+        let before = bytes.len()
+        let path2 = card_generate(show, root, dir, 61.0, false)?
+        assert path2 == path
+        assert std.sys.Fs.read(path2)?.len() == before
+    }
+}

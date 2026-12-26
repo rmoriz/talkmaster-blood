@@ -1,0 +1,159 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-latest
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: ffmpeg, clang and card font
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg clang fonts-dejavu-core
+      - name: install Blood 0.0.23
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: blood build talkmaster.main -o talkmaster
+      - name: smoke
+        run: |
+          ./talkmaster --version
+          ./talkmaster render examples/hello/episode.xml --tts silent --out "$PWD/build"
+          test -s build/out.wav
+
+  build:
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            name: linux-x86_64
+          - os: ubuntu-26.04-arm
+            name: linux-aarch64
+          - os: macos-latest
+            name: macos-aarch64
+    steps:
+      - uses: actions/checkout@v7
+      - name: install Blood 0.0.23
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: build
+        run: blood build talkmaster.main -o talkmaster
+      - name: smoke
+        run: |
+          ./talkmaster --version
+          ./talkmaster --help > /dev/null
+      - name: package
+        run: |
+          mkdir -p stage
+          cp talkmaster LICENSE stage/
+          tar -czf "talkmaster-${{ matrix.name }}.tar.gz" -C stage .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: talkmaster-*.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: anchor tag
+        run: |
+          if ! gh api --method PATCH "repos/{owner}/{repo}/git/refs/tags/latest" \
+               -f sha="$GITHUB_SHA" -F force=true >/dev/null 2>&1; then
+            gh api --method POST "repos/{owner}/{repo}/git/refs" \
+              -f ref=refs/tags/latest -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          tagged=$(gh api "repos/{owner}/{repo}/git/refs/tags/latest" --jq '.object.sha')
+          test "$tagged" = "$GITHUB_SHA" || {
+            echo "tag latest names $tagged, not $GITHUB_SHA"
+            exit 1
+          }
+          echo "latest -> $tagged"
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        run: |
+          cd dist
+          for name in linux-x86_64 linux-aarch64 macos-aarch64; do
+            ls "talkmaster-$name.tar.gz" >/dev/null
+          done
+          sha256sum talkmaster-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: notes
+        run: |
+          built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          cat > notes.md <<EOF
+          # Latest build
+
+          Rolling Blood build, rebuilt from \`main\` on every green CI run.
+
+          - Commit: \`$GITHUB_SHA\`
+          - Built: $built_at
+          - CI run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          ## Requirements
+
+          \`ffmpeg\` and \`ffprobe\` must be on \`PATH\`. The macOS binary is unsigned.
+
+          ## Assets
+
+          - \`talkmaster-linux-x86_64.tar.gz\`
+          - \`talkmaster-linux-aarch64.tar.gz\`
+          - \`talkmaster-macos-aarch64.tar.gz\`
+          - \`SHA256SUMS\`
+
+          Verify with \`sha256sum -c SHA256SUMS\`.
+
+          Source: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY
+          EOF
+      - name: publish
+        run: |
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest --verify-tag --title "Latest build" --notes-file notes.md
+          fi
+          gh release edit latest --draft=false --prerelease=false
+          gh release upload latest dist/talkmaster-*.tar.gz dist/SHA256SUMS --clobber
+          gh release edit latest --notes-file notes.md --latest
+      - name: verify
+        run: |
+          tagged=$(gh api "repos/{owner}/{repo}/git/refs/tags/latest" --jq '.object.sha')
+          test "$tagged" = "$GITHUB_SHA" || {
+            echo "tag latest moved during the run: $tagged"
+            exit 1
+          }
+          release=$(gh api "repos/{owner}/{repo}/releases/tags/latest" \
+            --jq '"\(.draft) \(.assets | length) \(.tag_name)"')
+          test "$release" = "false 4 latest" || {
+            echo "release is 'draft assets tag', not 'false 4 latest': $release"
+            exit 1
+          }
+          curl -fsSL "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/SHA256SUMS" >/dev/null

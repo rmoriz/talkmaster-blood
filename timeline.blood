@@ -1,0 +1,550 @@
+namespace talkmaster
+
+pub struct Clip {
+    pub path: str
+    pub start: f64
+    pub duration: f64
+    pub gain_db: f64 = 0.0
+    pub fade_in: f64 = 0.0
+    pub fade_out: f64 = 0.0
+    pub role: Role = .Voice
+    pub bed: bool = false
+    pub duck: bool = false
+    pub loop_: bool = false
+    pub trim: Option<(f64, f64)> = .None
+    pub speed: f64 = 1.0,
+}
+
+pub struct ChapterMark {
+    pub start: f64
+    pub title: str
+    pub img: Option<str> = .None
+    pub img_credit: Option<str> = .None
+    pub img_copyright: Option<str> = .None
+    pub img_source: Option<str> = .None
+    pub url: Option<str> = .None
+    pub hidden: bool = false,
+}
+
+pub struct AdMark {
+    pub start: f64
+    pub end: f64
+    pub filled: bool,
+}
+
+pub struct Resolved {
+    pub duration: f64
+    pub clips: Vec<Clip>
+    pub chapters: Vec<ChapterMark>
+    pub ads: Vec<AdMark>,
+}
+
+struct IdEntry { id: str, path: Vec<u64> }
+struct MemoEntry { path: Vec<u64>, start: f64, end: f64 }
+struct ProbeEntry { path: str, duration: f64 }
+struct PoolUse { id: str, count: u64 }
+
+struct Resolver {
+    root: str
+    ids: Vec<IdEntry>
+    memo: Vec<MemoEntry>
+    visiting: Vec<Vec<u64>>
+    probes: Vec<ProbeEntry>
+    pool_uses: Vec<PoolUse>
+    clips: Vec<Clip>
+    chapters: Vec<ChapterMark>
+    ads: Vec<AdMark>,
+}
+
+fn child_path(parent: Vec<u64>, index: u64) -> Vec<u64> {
+    let p = parent.clone()
+    p.push(index)
+    p
+}
+
+fn node_at(episode: Episode, path: Vec<u64>) -> u64 {
+    let cur: u64 = episode.timeline_root
+    for index in path {
+        let c = episode.nodes[cur].children[index]
+        cur = c
+    }
+    cur
+}
+
+fn index_ids(episode: Episode, idx: u64, path: Vec<u64>, mut ids: Vec<IdEntry>) {
+    if episode.nodes[idx].id is .Some(id) {
+        let idv = match episode.nodes[idx].id { .Some(v) => v.clone(), .None => "" }
+        ids.push(IdEntry { id: idv, path: path.clone() })
+    }
+    let n = episode.nodes[idx].children.len()
+    for i in 0..n {
+        let child = episode.nodes[idx].children[i]
+        let cp = path.clone()
+        cp.push(i)
+        index_ids(episode, child, cp, mut ids)
+    }
+}
+
+fn id_path(ids: Vec<IdEntry>, id: str) -> Option<Vec<u64>> {
+    for e in ids {
+        if e.id == id { return .Some(e.path.clone()) }
+    }
+    .None
+}
+
+fn memo_get(memo: Vec<MemoEntry>, path: Vec<u64>) -> Option<(f64, f64)> {
+    for e in memo {
+        if e.path == path { return .Some((e.start, e.end)) }
+    }
+    .None
+}
+
+fn is_visiting(visiting: Vec<Vec<u64>>, path: Vec<u64>) -> bool {
+    for v in visiting {
+        if v == path { return true }
+    }
+    false
+}
+
+fn probe_timeline_duration(mut r: Resolver, path: str) -> f64 needs { std.sys.Process } fails { Error } {
+    for p in r.probes {
+        if p.path == path { return p.duration }
+    }
+    let cmd = std.sys.command("ffprobe")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-show_entries")
+    std.sys.arg(mut cmd, "format=duration")
+    std.sys.arg(mut cmd, "-of")
+    std.sys.arg(mut cmd, "default=nw=1:nk=1")
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail error("ffprobe cannot be executed") }
+    if !(out.status is .Code { code: 0 }) {
+        fail error("ffprobe fails for $path: ${out.stderr.trim()}")
+    }
+    let text = out.stdout.trim()
+    let v = std.num.parse_f64(text) catch { _ => fail error("ffprobe without a duration for $path") }
+    r.probes.push(ProbeEntry { path: path.clone(), duration: v })
+    v
+}
+
+fn audio_length(episode: Episode, mut r: Resolver, src: str, trim: Option<(f64, f64)>) -> f64 needs { std.sys.Process } fails { Error } {
+    let path = std.path.join(r.root, src)
+    let total = probe_timeline_duration(mut r, path)?
+    match trim {
+        .None => total,
+        .Some(tr) => {
+            let span = tr.1 - tr.0
+            let rest = total - tr.0
+            fmax(fmin(span, rest), 0.0)
+        }
+    }
+}
+
+fn hash_u64(seed: i64, pool: str, index: u64) -> u64 {
+    let h = std.crypto.Sha256.new()
+    let s = std.i64.cast_unsigned(seed)
+    let sb: [u8; 8] = [0; 8]
+    for i in 0..8u64 { sb[7 - i] = (s >> (i * 8)).to_u8() }
+    std.crypto.Sha256.update(mut h, sb)
+    std.crypto.Sha256.update(mut h, pool)
+    let ib: [u8; 8] = [0; 8]
+    for i in 0..8u64 { ib[7 - i] = (index >> (i * 8)).to_u8() }
+    std.crypto.Sha256.update(mut h, ib)
+    let digest = std.crypto.Sha256.finish(mut h)
+    let n: u64 = 0
+    for i in 0..8u64 { n = (n << 8) | digest[i].to_u64() }
+    n
+}
+
+fn pool_use_count(mut r: Resolver, id: str) -> u64 {
+    for i in 0..r.pool_uses.len() {
+        if r.pool_uses[i].id == id {
+            let v = r.pool_uses[i].count
+            r.pool_uses[i].count = v + 1
+            return v
+        }
+    }
+    r.pool_uses.push(PoolUse { id: id.clone(), count: 1 })
+    0
+}
+
+fn pick_item(episode: Episode, mut r: Resolver, pool: Pool) -> (Audio, f64) needs { std.sys.Process } fails { Error } {
+    let occurrence = pool_use_count(mut r, pool.id)
+    let len = pool.items.len()
+    let index: u64 = match pool.order {
+        .First => 0,
+        .Random => hash_u64(episode.seed, pool.id, occurrence) % len,
+        .Cycle => {
+            let order: Vec<u64> = Vec.new()
+            for i in 0..len { order.push(i) }
+            // insertion sort by hash, matching sort_by_key
+            let i: u64 = 1
+            while i < len {
+                let key = order[i]
+                let hk = hash_u64(episode.seed, pool.id, key)
+                let j = i
+                while j > 0 && hash_u64(episode.seed, pool.id, order[j - 1]) > hk {
+                    order[j] = order[j - 1]
+                    j -= 1
+                }
+                order[j] = key
+                i += 1
+            }
+            order[occurrence % len]
+        }
+    }
+    let item = pool.items[index].clone()
+    let length = audio_length(episode, mut r, item.src.clone(), item.trim)?
+    (item, length)
+}
+
+fn start_of(episode: Episode, mut r: Resolver, path: Vec<u64>) -> f64 needs { std.sys.Process } fails { Error } {
+    if path.len() == 0 { return 0.0 }
+    let idx = node_at(episode, path.clone())
+    let node = episode.nodes[idx]
+    let parent = path.slice(0, path.len() - 1)
+    let index = path[path.len() - 1]
+    let parent_start = start_of(episode, mut r, parent.clone())?
+    match node.begin {
+        .Some(.Offset(offset)) => return parent_start + offset,
+        .Some(.Anchor { id, edge, offset }) => {
+            let target = match id_path(r.ids, id) {
+                .Some(t) => t,
+                .None => fail error("timing refers to an unknown id: $id"),
+            }
+            let (begin, end) = resolve_node(episode, mut r, target)?
+            return match edge {
+                .Begin => begin + offset,
+                .End => end + offset,
+            }
+        },
+        .None => {}
+    }
+    let parent_idx = node_at(episode, parent.clone())
+    let parent_kind_is_seq = episode.nodes[parent_idx].kind is .Seq || episode.nodes[parent_idx].kind is .Ad
+    if parent_kind_is_seq {
+        if index == 0 { return parent_start }
+        let previous = child_path(parent, index - 1)
+        let resolved = resolve_node(episode, mut r, previous)?
+        return resolved.1
+    }
+    parent_start
+}
+
+fn explicit_end(episode: Episode, mut r: Resolver, path: Vec<u64>) -> f64 needs { std.sys.Process } fails { Error } {
+    let idx = node_at(episode, path.clone())
+    let node = episode.nodes[idx]
+    let parent: Vec<u64> = if path.len() > 0 { path.slice(0, path.len() - 1) } else { Vec.new() }
+    let parent_start = start_of(episode, mut r, parent)?
+    match node.end {
+        .None => fail error("no end set"),
+        .Some(.Offset(offset)) => parent_start + offset,
+        .Some(.Anchor { id, edge, offset }) => {
+            let target = match id_path(r.ids, id) {
+                .Some(t) => t,
+                .None => fail error("timing refers to an unknown id: $id"),
+            }
+            let (begin, end) = resolve_node(episode, mut r, target)?
+            match edge {
+                .Begin => begin + offset,
+                .End => end + offset,
+            }
+        }
+    }
+}
+
+fn chapter_marks_emit(episode: Episode, mut r: Resolver, path: Vec<u64>, start: f64, end: f64, children: Vec<u64>, parallel: bool) -> () needs { std.sys.Process } fails { Error } {
+    for i in 0..children.len() {
+        let cidx = children[i]
+        if episode.nodes[cidx].kind is .Chapter(ch) {
+            let at: f64 = if parallel {
+                start
+            } else {
+                let next_index: Option<u64> = .None
+                let k = i + 1
+                while k < children.len() {
+                    if !(episode.nodes[children[k]].kind is .Chapter(_)) {
+                        next_index = .Some(k)
+                        break
+                    }
+                    k += 1
+                }
+                match next_index {
+                    .Some(ni) => start_of(episode, mut r, child_path(path.clone(), ni))?,
+                    .None => end,
+                }
+            }
+            let chapter = ch
+            r.chapters.push(ChapterMark {
+                start: at,
+                title: chapter.title.clone(),
+                img: chapter.img.clone(),
+                img_credit: chapter.img_credit.clone(),
+                img_copyright: chapter.img_copyright.clone(),
+                img_source: chapter.img_source.clone(),
+                url: chapter.url.clone(),
+                hidden: chapter.hidden,
+            })
+        }
+    }
+}
+
+fn place_bed(episode: Episode, mut r: Resolver, path: Vec<u64>, start: f64, end: f64) -> () fails { Error } {
+    let node_idx = node_at(episode, path.clone())
+    let node = episode.nodes[node_idx]
+    if node.kind is .Bed(bed) {
+        let length = fmax(end - start, 0.0)
+        r.clips.push(Clip {
+            path: std.path.join(r.root, bed.src),
+            start,
+            duration: length,
+            gain_db: bed.gain,
+            fade_in: bed.fade_in,
+            fade_out: bed.fade_out,
+            role: .Music,
+            bed: true,
+            duck: bed.duck,
+            loop_: bed.loop_,
+            trim: .None,
+            speed: 1.0,
+        })
+        r.memo.push(MemoEntry { path: path.clone(), start, end })
+        return ()
+    }
+    fail error("place_bed on ${node_kind_name(node)}")
+}
+
+fn leaf_node(episode: Episode, mut r: Resolver, node_idx: u64, start: f64) -> f64 needs { std.sys.Process } fails { Error } {
+    let node = episode.nodes[node_idx]
+    match node.kind {
+        .Speech(speech) => {
+            if speech.units.len() != speech.unit_files.len() || speech.units.len() != speech.unit_durations.len() {
+                fail error("speech is not synthesized yet")
+            }
+            let cursor = start
+            let speed = speech.style.speed
+            if speed is .None {
+                match voice_index(episode, speech.speaker) {
+                    .Some(vi) => speed = episode.voices[vi].speed,
+                    .None => {}
+                }
+            }
+            let sp = match speed { .Some(v) => v, .None => 1.0 }
+            for i in 0..speech.units.len() {
+                let unit = speech.units[i]
+                let file = speech.unit_files[i]
+                let duration = speech.unit_durations[i]
+                r.clips.push(Clip {
+                    path: file.clone(),
+                    start: cursor,
+                    duration,
+                    gain_db: 0.0,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                    role: .Voice,
+                    bed: false,
+                    duck: false,
+                    loop_: false,
+                    trim: .None,
+                    speed: sp,
+                })
+                cursor += duration + unit.gap_after
+            }
+            cursor
+        },
+        .Audio(audio) => {
+            let length = audio_length(episode, mut r, audio.src.clone(), audio.trim)?
+            r.clips.push(Clip {
+                path: std.path.join(r.root, audio.src),
+                start,
+                duration: length,
+                gain_db: audio.gain,
+                fade_in: audio.fade_in,
+                fade_out: audio.fade_out,
+                role: audio.role,
+                bed: false,
+                duck: false,
+                loop_: false,
+                trim: audio.trim,
+                speed: 1.0,
+            })
+            start + length
+        },
+        .Pause(p) => start + p.time,
+        .Separator(sep) => {
+            let pi = match pool_index(episode, sep.pool) {
+                .Some(p) => p,
+                .None => fail error("unknown pool: ${sep.pool}"),
+            }
+            let pool = episode.pools[pi].clone()
+            let picked = pick_item(episode, mut r, pool.clone())?
+            let item = picked.0
+            let length = picked.1
+            let gain = match sep.gain { .Some(g) => g, .None => pool.gain }
+            r.clips.push(Clip {
+                path: std.path.join(r.root, item.src),
+                start,
+                duration: length,
+                gain_db: gain,
+                fade_in: item.fade_in,
+                fade_out: item.fade_out,
+                role: item.role,
+                bed: false,
+                duck: false,
+                loop_: false,
+                trim: item.trim,
+                speed: 1.0,
+            })
+            start + length + pool.gap
+        },
+        .Chapter(_) => start,
+        _ => fail error("not a leaf: ${node_kind_name(node)}"),
+    }
+}
+
+fn sequence_node(episode: Episode, mut r: Resolver, path: Vec<u64>, start: f64, children: Vec<u64>, end_ref: Option<TimeRef>) -> f64 needs { std.sys.Process } fails { Error } {
+    let end = start
+    for i in 0..children.len() {
+        let cp = child_path(path.clone(), i)
+        let resolved = resolve_node(episode, mut r, cp)?
+        end = fmax(end, resolved.1)
+    }
+    if end_ref is .Some(_) {
+        end = explicit_end(episode, mut r, path.clone())?
+    }
+    chapter_marks_emit(episode, mut r, path.clone(), start, end, children, false)?
+    end
+}
+
+fn parallel_node(episode: Episode, mut r: Resolver, path: Vec<u64>, start: f64, node_idx: u64) -> f64 needs { std.sys.Process } fails { Error } {
+    let children = episode.nodes[node_idx].children.clone()
+    let endsync: Option<Ends> = match episode.nodes[node_idx].endsync { .Some(e) => .Some(e.clone()), .None => .None }
+    let end_ref: Option<TimeRef> = match episode.nodes[node_idx].end { .Some(e) => .Some(e.clone()), .None => .None }
+    let ends: Vec<f64> = Vec.new()
+    let bed_indices: Vec<u64> = Vec.new()
+    let bed_explicits: Vec<Option<f64>> = Vec.new()
+    for i in 0..children.len() {
+        let cidx = children[i]
+        if episode.nodes[cidx].kind is .Bed(_) {
+            let ex: Option<f64> = .None
+            if episode.nodes[cidx].end is .Some(_) {
+                ex = .Some(explicit_end(episode, mut r, child_path(path.clone(), i))?)
+            }
+            bed_indices.push(i)
+            bed_explicits.push(ex)
+            continue
+        }
+        let resolved = resolve_node(episode, mut r, child_path(path.clone(), i))?
+        ends.push(resolved.1)
+    }
+    let end: f64 = if ends.len() == 0 {
+        start
+    } else {
+        match endsync {
+            .Some(.First) => {
+                let m = ends[0]
+                for e in ends { m = fmin(m, e) }
+                m
+            },
+            .Some(.Id(id)) => {
+                let found: Option<u64> = .None
+                for i in 0..children.len() {
+                    if episode.nodes[children[i]].id is .Some(cid) {
+                        let cv = match episode.nodes[children[i]].id { .Some(v) => v, .None => "" }
+                        if cv == id { found = .Some(i); break }
+                    }
+                }
+                let Some(index) = found else { fail error("endsync names no child: $id") }
+                if episode.nodes[children[index]].kind is .Bed(_) {
+                    fail error("endsync cannot name a <bed>: $id")
+                }
+                let resolved = resolve_node(episode, mut r, child_path(path.clone(), index))?
+                resolved.1
+            },
+            _ => {
+                let m = start
+                for e in ends { m = fmax(m, e) }
+                m
+            }
+        }
+    }
+    if end_ref is .Some(_) {
+        end = explicit_end(episode, mut r, path.clone())?
+    }
+    for i in 0..bed_explicits.len() {
+        match bed_explicits[i] {
+            .Some(bed_end) => end = fmax(end, bed_end),
+            .None => {}
+        }
+    }
+    for i in 0..bed_indices.len() {
+        let cp = child_path(path.clone(), bed_indices[i])
+        let child_start = start_of(episode, mut r, cp.clone())?
+        let bed_end = match bed_explicits[i] { .Some(v) => v, .None => end }
+        if bed_end < child_start { fail error("<bed> ends before its start") }
+        place_bed(episode, mut r, cp, child_start, bed_end)?
+    }
+    chapter_marks_emit(episode, mut r, path.clone(), start, end, children, true)?
+    end
+}
+
+fn compute_node(episode: Episode, mut r: Resolver, path: Vec<u64>) -> (f64, f64) needs { std.sys.Process } fails { Error } {
+    let idx = node_at(episode, path.clone())
+    let start = start_of(episode, mut r, path.clone())?
+    let kind_is_seq = episode.nodes[idx].kind is .Seq
+    let kind_is_ad = episode.nodes[idx].kind is .Ad
+    let kind_is_par = episode.nodes[idx].kind is .Par
+    let kind_is_bed = episode.nodes[idx].kind is .Bed
+    let end = start
+    if kind_is_seq {
+        let children = episode.nodes[idx].children.clone()
+        let end_ref: Option<TimeRef> = match episode.nodes[idx].end { .Some(e) => .Some(e.clone()), .None => .None }
+        end = sequence_node(episode, mut r, path.clone(), start, children, end_ref)?
+    } else if kind_is_ad {
+        let children = episode.nodes[idx].children.clone()
+        if children.len() == 0 {
+            end = start
+        } else {
+            let end_ref: Option<TimeRef> = match episode.nodes[idx].end { .Some(e) => .Some(e.clone()), .None => .None }
+            end = sequence_node(episode, mut r, path.clone(), start, children, end_ref)?
+        }
+        let filled = episode.nodes[idx].children.len() > 0
+        r.ads.push(AdMark { start, end, filled })
+    } else if kind_is_par {
+        end = parallel_node(episode, mut r, path.clone(), start, idx)?
+    } else if kind_is_bed {
+        let parent: Vec<u64> = if path.len() > 0 { path.slice(0, path.len() - 1) } else { Vec.new() }
+        let parent_resolved = resolve_node(episode, mut r, parent)?
+        end = parent_resolved.1
+    } else {
+        end = leaf_node(episode, mut r, idx, start)?
+    }
+    (start, end)
+}
+
+fn resolve_node(episode: Episode, mut r: Resolver, path: Vec<u64>) -> (f64, f64) needs { std.sys.Process } fails { Error } {
+    match memo_get(r.memo, path.clone()) {
+        .Some(v) => return v,
+        .None => {}
+    }
+    if is_visiting(r.visiting, path.clone()) {
+        fail error("timings form a cycle")
+    }
+    r.visiting.push(path.clone())
+    let value = compute_node(episode, mut r, path.clone())?
+    r.visiting.truncate(r.visiting.len() - 1)
+    r.memo.push(MemoEntry { path: path.clone(), start: value.0, end: value.1 })
+    value
+}
+
+pub fn resolve_timeline(episode: Episode, root: str) -> Resolved needs { std.sys.Process } fails { Error } {
+    let r = Resolver {
+        root: root.clone(),
+        ids: [], memo: [], visiting: [], probes: [], pool_uses: [],
+        clips: [], chapters: [], ads: [],
+    }
+    index_ids(episode, episode.timeline_root, [], mut r.ids)
+    let resolved = resolve_node(episode, mut r, [])?
+    Resolved { duration: resolved.1, clips: r.clips, chapters: r.chapters, ads: r.ads }
+}

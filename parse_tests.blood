@@ -1,0 +1,137 @@
+namespace talkmaster
+
+const MINIMAL: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<episode xmlns="urn:podml:1" version="1" date="2026-01-12" lang="en">
+  <show name="Minimal"/>
+  <voices>
+    <voice id="host" provider="silent" model="m" name="n"/>
+  </voices>
+  <timeline>
+    <seq>
+      <speech speaker="host">Hello. World.</speech>
+    </seq>
+  </timeline>
+  <outputs>
+    <output file="out.wav" container="wav" codec="pcm" chapters="false" artwork="false"/>
+  </outputs>
+</episode>
+"#
+
+test "parses a minimal document" {
+    let episode = parse_episode(MINIMAL)?
+    assert episode.date == "2026-01-12"
+    assert episode.voices.len() == 1
+    let root = episode.nodes[episode.timeline_root]
+    assert root.kind is .Seq
+    assert root.children.len() == 1
+    let speech = episode.nodes[root.children[0]]
+    assert speech.kind is .Speech
+}
+
+test "rejects unknown attribute" {
+    let broken = MINIMAL.replace("<show name=\"Minimal\"/>", "<show name=\"Minimal\" loud=\"true\"/>")
+    let r: Result<Episode, Error> = try { parse_episode(broken)? }
+    let e = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+    assert e.contains("loud")
+}
+
+test "rejects ad outside sequence" {
+    let broken = MINIMAL.replace("<speech speaker=\"host\">Hello. World.</speech>", "<par><ad/></par>")
+    let r: Result<Episode, Error> = try { parse_episode(broken)? }
+    let e = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+    assert e.contains("ad")
+}
+
+test "parses a video output" {
+    let doc = MINIMAL.replace(
+        "<output file=\"out.wav\" container=\"wav\" codec=\"pcm\" chapters=\"false\" artwork=\"false\"/>",
+        "<output file=\"out.mp4\" container=\"mp4\" codec=\"aac\" video=\"1080x1920\" image=\"frame.png\" chapters=\"false\"/>",
+    )
+    let episode = parse_episode(doc)?
+    assert episode.outputs[0].video == .Some((1080, 1920))
+    assert episode.outputs[0].image == .Some("frame.png")
+}
+
+test "rejects video size without height" {
+    let doc = MINIMAL.replace(
+        "<output file=\"out.wav\" container=\"wav\" codec=\"pcm\" chapters=\"false\" artwork=\"false\"/>",
+        "<output file=\"out.mp4\" container=\"mp4\" codec=\"aac\" video=\"1080\"/>",
+    )
+    let r: Result<Episode, Error> = try { parse_episode(doc)? }
+    let e = match r { .Err(Error { message }) => message, .Ok(_) => "" }
+    assert e.contains("WIDTHxHEIGHT")
+}
+
+test "parses generated artwork variants" {
+    let auto = MINIMAL.replace(
+        "<show name=\"Minimal\"/>",
+        "<show name=\"Minimal\"><artwork src=\"auto\" prompt=\"two microphones\" provider=\"gemini\" model=\"gemini-nano-banana-3\" credit=\"Cover\"/></show>",
+    )
+    let ep = parse_episode(auto)?
+    assert ep.show.artwork == .Some("auto")
+    assert ep.show.artwork_prompt == .Some("two microphones")
+    assert ep.show.artwork_provider == .Some("gemini")
+    assert ep.show.artwork_model == .Some("gemini-nano-banana-3")
+    assert ep.show.artwork_credit == .Some("Cover")
+
+    let padded = MINIMAL.replace("<show name=\"Minimal\"/>", "<show name=\"Minimal\"><artwork src=\" card \"/></show>")
+    assert parse_episode(padded)?.show.artwork == .Some("card")
+}
+
+test "collapses whitespace and splits isolate" {
+    let padded = MINIMAL.replace(
+        "<speech speaker=\"host\">Hello. World.</speech>",
+        "<speech speaker=\"host\">Hello.<isolate/>World.</speech>",
+    )
+    let ep = parse_episode(padded)?
+    let speech = ep.nodes[ep.nodes[ep.timeline_root].children[0]]
+    let units = match speech.kind {
+        .Speech(data) => data.units,
+        _ => [],
+    }
+    assert units.len() == 2
+    assert units[0].text == "Hello."
+    assert units[1].text == "World."
+    assert units[0].gap_after == SPLICE_GAP
+}
+
+test "parses postproduction chain" {
+    let doc = MINIMAL.replace(
+        "<timeline>",
+        "<postproduction><high-pass frequency=\"80\"/><equalizer type=\"low-shelf\" frequency=\"100\" gain=\"2\"/><compressor threshold=\"-18\" ratio=\"2.5\"/><limiter ceiling=\"-1\"/></postproduction><timeline>",
+    )
+    let ep = parse_episode(doc)?
+    assert ep.postproduction.effects.len() == 4
+}
+
+test "parses durations and anchors" {
+    assert duration_value("2")? == 2.0
+    assert duration_value("2.5s")? == 2.5
+    assert duration_value("250ms")? == 0.25
+    match time_ref("1.5s")? {
+        .Offset(v) => assert v == 1.5,
+        _ => assert false,
+    }
+    match time_ref("intro.end-1.2s")? {
+        .Anchor { id, edge, offset } => {
+            assert id == "intro"
+            assert edge is .End
+            assert offset == -1.2
+        },
+        _ => assert false,
+    }
+}
+
+test "parses speech units with break gap" {
+    let doc = MINIMAL.replace(
+        "<speech speaker=\"host\">Hello. World.</speech>",
+        "<speech speaker=\"host\">  Hello. \t\n World.  </speech>",
+    )
+    let ep = parse_episode(doc)?
+    let speech = ep.nodes[ep.nodes[ep.timeline_root].children[0]]
+    let units = match speech.kind {
+        .Speech(data) => data.units,
+        _ => [],
+    }
+    assert units[0].text == "Hello. World."
+}

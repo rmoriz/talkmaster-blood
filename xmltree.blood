@@ -1,0 +1,154 @@
+namespace talkmaster
+
+pub struct XAttr {
+    pub name: str
+    pub value: str
+}
+
+pub enum XChild {
+    Text(str),
+    Elem(u64),
+}
+
+pub struct XNode {
+    pub name: str
+    pub attrs: Vec<XAttr> = []
+    pub children: Vec<XChild> = [],
+}
+
+pub struct XTree {
+    pub nodes: Vec<XNode>
+    pub root: u64
+}
+
+fn bytes_text(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+/// Strict little XML tree built on the incremental scanner.
+/// Entity references are decoded; comments, PIs and declarations are ignored.
+pub fn parse_xml(source: str) -> XTree fails { Error } {
+    let s = xml.Scanner.new()
+    s.push(source)
+    s.finish()
+    let nodes: Vec<XNode> = Vec.new()
+    let stack: Vec<u64> = Vec.new()
+    let root: Option<u64> = .None
+    loop {
+        let step = s.next() catch {
+            _ => fail error("XML is not well-formed"),
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => break,
+            .Token { token } => {
+                let buf = s.buffer()
+                let kind = token.kind
+                if kind is .StartTag {
+                    let name = bytes_text(token.local(buf))
+                    let attrs: Vec<XAttr> = Vec.new()
+                    let it = token.attrs(buf)
+                    while it.next(buf) is .Some(attr) {
+                        attrs.push(XAttr {
+                            name: bytes_text(attr.qualified(buf)),
+                            value: attr.value(buf),
+                        })
+                    }
+                    let idx = nodes.len()
+                    nodes.push(XNode { name, attrs, children: [] })
+                    if stack.len() > 0 {
+                        let parent = stack[stack.len() - 1]
+                        nodes[parent].children.push(.Elem(idx))
+                    } else {
+                        if root is .Some(_) { fail error("XML is not well-formed") }
+                        root = .Some(idx)
+                    }
+                    stack.push(idx)
+                } else if kind is .EmptyTag {
+                    let name = bytes_text(token.local(buf))
+                    let attrs: Vec<XAttr> = Vec.new()
+                    let it = token.attrs(buf)
+                    while it.next(buf) is .Some(attr) {
+                        attrs.push(XAttr {
+                            name: bytes_text(attr.qualified(buf)),
+                            value: attr.value(buf),
+                        })
+                    }
+                    let idx = nodes.len()
+                    nodes.push(XNode { name, attrs, children: [] })
+                    if stack.len() > 0 {
+                        let parent = stack[stack.len() - 1]
+                        nodes[parent].children.push(.Elem(idx))
+                    } else {
+                        if root is .Some(_) { fail error("XML is not well-formed") }
+                        root = .Some(idx)
+                    }
+                } else if kind is .EndTag {
+                    if stack.len() == 0 { fail error("XML is not well-formed") }
+                    let idx = stack.pop() ?? 0
+                    let name = bytes_text(token.local(buf))
+                    if nodes[idx].name != name { fail error("XML is not well-formed") }
+                } else if kind is .Text {
+                    let text = xml.decode(token.content(buf))
+                    if stack.len() > 0 {
+                        let parent = stack[stack.len() - 1]
+                        nodes[parent].children.push(.Text(text))
+                    } else if text.trim().len() > 0 {
+                        fail error("XML is not well-formed")
+                    }
+                } else if kind is .Cdata {
+                    let text = std.text.from_utf8_slice(token.content(buf)) ?? ""
+                    if stack.len() > 0 {
+                        let parent = stack[stack.len() - 1]
+                        nodes[parent].children.push(.Text(text))
+                    }
+                }
+            }
+        }
+    }
+    if stack.len() != 0 { fail error("XML is not well-formed") }
+    let Some(r) = root else { fail error("XML is not well-formed") }
+    XTree { nodes, root: r }
+}
+
+pub fn xattr(node: XNode, name: str) -> Option<str> {
+    for a in node.attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+pub fn xhas_attr(node: XNode, name: str) -> bool {
+    for a in node.attrs {
+        if a.name == name { return true }
+    }
+    false
+}
+
+pub fn xchild_elems(tree: XTree, idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for c in tree.nodes[idx].children {
+        if c is .Elem(i) { out.push(i) }
+    }
+    out
+}
+
+pub fn xnode_name(tree: XTree, idx: u64) -> str {
+    tree.nodes[idx].name.clone()
+}
+
+/// All descendant text, trimmed, entities already decoded.
+pub fn xtext(tree: XTree, idx: u64) -> str {
+    let out: str = ""
+    collect_xtext(tree, idx, mut out)
+    out.trim()
+}
+
+fn collect_xtext(tree: XTree, idx: u64, mut out: str) {
+    for c in tree.nodes[idx].children {
+        match c {
+            .Text(t) => out.push(t),
+            .Elem(i) => collect_xtext(tree, i, mut out),
+        }
+    }
+}

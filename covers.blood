@@ -1,0 +1,430 @@
+namespace talkmaster
+
+pub const CARD_KEY_VERSION: str = "2"
+pub const REMOTE_KEY_VERSION: str = "1"
+pub const GEMINI_IMAGE_REVISION: str = "2026-05-20"
+
+fn images_dir(root: str) -> str {
+    std.path.join(cache_dir(root), "images")
+}
+
+fn strip_root(root: str, path: str) -> str fails { Error } {
+    if path.starts_with(root) && path.len() > root.len() && std.text.byte(path, root.len()) == '/' {
+        return path[root.len() + 1..].clone()
+    }
+    fail error("image lies outside the document: $path")
+}
+
+fn font_identity(path: str) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let bytes = read_bytes_file(path) catch {
+        _ => fail error("card: font is not readable: $path"),
+    }
+    let h = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut h, bytes)
+    let digest = std.crypto.Sha256.finish(mut h)
+    (path.clone(), std.enc.hex_str(digest))
+}
+
+pub fn check_card_font(root: str) -> () needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = find_font()?
+    let _ = ttf_load(path)?
+}
+
+pub fn card_cache_key(show: Show, length: str, font_path: str, font_digest: str) -> str {
+    let color = match show.artwork_color {
+        .Some(c) => {
+            let t = c.trim()
+            if t.len() > 0 { t.clone() } else { CARD_COLOR.clone() }
+        },
+        .None => CARD_COLOR.clone(),
+    }
+    image_key([CARD_KEY_VERSION, "card", show.name.clone(), length.clone(), color, CARD_FOOTER.clone(), font_path.clone(), font_digest.clone()])
+}
+
+fn hex_nibble(c: u8) -> u8 fails { Error } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    fail error("card: color is not #rrggbb")
+}
+
+fn parse_color(value: str) -> (u8, u8, u8) fails { Error } {
+    let v = value.trim()
+    if !v.starts_with("#") || v.len() != 7 { fail error("card: color is not #rrggbb: $value") }
+    let hex = v[1..]
+    let hb: [u8] = hex
+    let r = (hex_nibble(hb[0])? << 4) | hex_nibble(hb[1])?
+    let g = (hex_nibble(hb[2])? << 4) | hex_nibble(hb[3])?
+    let b = (hex_nibble(hb[4])? << 4) | hex_nibble(hb[5])?
+    (r, g, b)
+}
+
+fn text_colors(bg: (u8, u8, u8)) -> ([u8; 3], [u8; 3]) {
+    let luma = (2126u32 * bg.0.to_u32() + 7152u32 * bg.1.to_u32() + 722u32 * bg.2.to_u32()) / 10000u32
+    if luma > 150 { ([0x11, 0x11, 0x11], [0x33, 0x33, 0x33]) } else { ([255, 255, 255], [0xbb, 0xbb, 0xbb]) }
+}
+
+const TITLE_SIZE: f64 = 88.0
+const TITLE_MIN_SIZE: f64 = 48.0
+const TITLE_MAX_LINES: u64 = 4
+const LINE_HEIGHT: f64 = 1.2
+const MAX_LINE_WIDTH: f64 = 1400.0 * 0.86
+const DURATION_SIZE: f64 = 56.0
+const FOOTER_SIZE_MAX: f64 = 72.0
+const FOOTER_SIZE_MIN: f64 = 28.0
+const FOOTER_MARGIN: f64 = 60.0
+const FOOTER_MAX_WIDTH: f64 = 1400.0 - 2.0 * 60.0
+
+struct CardLayout {
+    title_size: f64
+    title_lines: Vec<str>
+    title_top: f64
+    line_height: f64
+    duration_top: f64
+    footer_size: f64
+    footer_top: f64,
+}
+
+fn fit_footer(font: TtfFont) -> f64 {
+    let widest = ttf_text_width(font, CARD_FOOTER, FOOTER_SIZE_MAX)
+    if widest <= 0.0 { return FOOTER_SIZE_MAX }
+    let raw = (FOOTER_SIZE_MAX * FOOTER_MAX_WIDTH / widest).floor()
+    clamp_f64(raw, FOOTER_SIZE_MIN, FOOTER_SIZE_MAX)
+}
+
+fn ellipsize_font(font: TtfFont, text: str, size: f64) -> str {
+    let suffix = "…"
+    let suffix_w = ttf_text_width(font, suffix, size)
+    let out: str = ""
+    for c in text.chars() {
+        let cp: u32 = c
+        let ch = std.text.from_scalar(cp)
+        let candidate = "$out$ch"
+        if ttf_text_width(font, candidate, size) + suffix_w > MAX_LINE_WIDTH { break }
+        out.push(ch)
+    }
+    out.push(suffix)
+    out
+}
+
+fn wrap_font(font: TtfFont, words_v: Vec<str>, size: f64) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let current: str = ""
+    for w in words_v {
+        if current.len() == 0 {
+            current = w.clone()
+            continue
+        }
+        let candidate = "$current $w"
+        if ttf_text_width(font, candidate, size) <= MAX_LINE_WIDTH {
+            current = candidate
+        } else {
+            lines.push(current.clone())
+            current = w.clone()
+        }
+    }
+    if current.len() > 0 { lines.push(current) }
+    lines
+}
+
+fn fit_title_font(font: TtfFont, title: str) -> (f64, Vec<str>) {
+    let ws = words(title)
+    if ws.len() == 0 { return (TITLE_SIZE, []) }
+    let widest: f64 = 0.0
+    for w in ws { widest = fmax(widest, ttf_text_width(font, w, TITLE_SIZE)) }
+    let size = TITLE_SIZE
+    if widest > MAX_LINE_WIDTH {
+        size = clamp_f64((TITLE_SIZE * MAX_LINE_WIDTH / widest).floor(), TITLE_MIN_SIZE, TITLE_SIZE)
+    }
+    let lines = wrap_font(font, ws.clone(), size)
+    for i in 0..lines.len() {
+        if ttf_text_width(font, lines[i], size) > MAX_LINE_WIDTH {
+            lines[i] = ellipsize_font(font, lines[i], size)
+        }
+    }
+    if lines.len() > TITLE_MAX_LINES {
+        lines.truncate(TITLE_MAX_LINES)
+        lines[TITLE_MAX_LINES - 1] = ellipsize_font(font, lines[TITLE_MAX_LINES - 1], size)
+    }
+    (size, lines)
+}
+
+fn card_layout(font: TtfFont, title: str, duration: str) -> CardLayout {
+    let fit = fit_title_font(font, title)
+    let title_size = fit.0
+    let title_lines = fit.1
+    let line_height = title_size * LINE_HEIGHT
+    let count = if title_lines.len() > 0 { title_lines.len() } else { 1 }
+    let block = line_height * count.to_f64()
+    let footer_size = fit_footer(font)
+    let footer_top = 1400.0 - FOOTER_MARGIN - footer_size * LINE_HEIGHT
+    let title_top = fmax((1400.0 - block) / 2.0 - 120.0, 140.0)
+    CardLayout {
+        title_size, title_lines, title_top, line_height,
+        duration_top: title_top + block + 56.0, footer_size, footer_top,
+    }
+}
+
+struct CardCanvas {
+    width: u64
+    height: u64
+    pixels: Vec<u8>,
+}
+
+fn canvas_filled(w: u64, h: u64, color: [u8; 3]) -> CardCanvas {
+    let pixels = Vec.with_capacity<u8>(w * h * 3)
+    for _ in 0..(w * h) {
+        pixels.push(color[0])
+        pixels.push(color[1])
+        pixels.push(color[2])
+    }
+    CardCanvas { width: w, height: h, pixels }
+}
+
+fn canvas_blend(mut c: CardCanvas, x: i64, y: i64, width: u64, height: u64, alpha: Vec<u8>, color: [u8; 3]) {
+    for row in 0..height {
+        let py = y + row.to_i64()
+        if py < 0 || py >= c.height.to_i64() { continue }
+        for col in 0..width {
+            let px = x + col.to_i64()
+            if px < 0 || px >= c.width.to_i64() { continue }
+            let a = alpha[row * width + col].to_u32()
+            if a == 0 { continue }
+            let idx = (py.to_u64() * c.width + px.to_u64()) * 3
+            for ch in 0..3u64 {
+                let dst = c.pixels[idx + ch].to_u32()
+                let src = color[ch].to_u32()
+                c.pixels[idx + ch] = ((src * a + dst * (255 - a)) / 255).to_u8()
+            }
+        }
+    }
+}
+
+fn canvas_draw_text(mut canvas: CardCanvas, font: TtfFont, text: str, size: f64, baseline: f64, color: [u8; 3]) {
+    let width = ttf_text_width(font, text, size)
+    let pen = (canvas.width.to_f64() - width) / 2.0
+    let s = size / font.units_per_em.to_f64()
+    let cursor = pen
+    for c in text.chars() {
+        let cp: u32 = c
+        let bmp = ttf_rasterize(font, cp, size)
+        if bmp.width > 0 && bmp.height > 0 {
+            let gx = cursor.round().to_i64() + bmp.left
+            let gy = baseline.round().to_i64() - bmp.top
+            canvas_blend(mut canvas, gx, gy, bmp.width.to_u64(), bmp.height.to_u64(), bmp.alpha, color)
+        }
+        let gid = ttf_glyph_index(font, cp)
+        cursor += ttf_advance(font, gid) * s
+    }
+}
+
+fn canvas_rgba(c: CardCanvas) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(c.width * c.height * 4)
+    for i in 0..(c.width * c.height) {
+        out.push(c.pixels[i * 3])
+        out.push(c.pixels[i * 3 + 1])
+        out.push(c.pixels[i * 3 + 2])
+        out.push(255)
+    }
+    out
+}
+
+fn card_generate(show: Show, root: str, dir: str, duration: f64, force: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let color = match show.artwork_color {
+        .Some(c) => {
+            let t = c.trim()
+            if t.len() > 0 { t.clone() } else { CARD_COLOR.clone() }
+        },
+        .None => CARD_COLOR.clone(),
+    }
+    let length = format_duration(duration)
+    let font_path = find_font()?
+    let ident = font_identity(font_path.clone())?
+    let key = card_cache_key(show.clone(), length.clone(), ident.0, ident.1)
+    let path = std.path.join(dir, "$key.png")
+    if file_exists(path) && !force {
+        return path
+    }
+    let font = ttf_load(font_path)?
+    let bg = parse_color(color)?
+    let colors = text_colors(bg)
+    let layout = card_layout(font, show.name, length)
+    let canvas = canvas_filled(1400, 1400, [bg.0, bg.1, bg.2])
+    let title_ascent = ttf_ascent(font, layout.title_size)
+    for i in 0..layout.title_lines.len() {
+        let baseline = layout.title_top + title_ascent + i.to_f64() * layout.line_height
+        canvas_draw_text(mut canvas, font, layout.title_lines[i], layout.title_size, baseline, colors.0)
+    }
+    canvas_draw_text(mut canvas, font, length, DURATION_SIZE, layout.duration_top + ttf_ascent(font, DURATION_SIZE), colors.0)
+    canvas_draw_text(mut canvas, font, CARD_FOOTER, layout.footer_size, layout.footer_top + ttf_ascent(font, layout.footer_size), colors.1)
+    let rgba = canvas_rgba(canvas)
+    let img = image.Image { w: 1400, h: 1400, pixels: rgba }
+    let png = image.png_encode(img) catch {
+        _ => fail error("card failed (png encode)"),
+    }
+    let partial = "$path.tmp.png"
+    write_bytes_file(partial.clone(), png)?
+    try {
+        std.sys.Fs.rename(partial.clone(), path.clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            try { std.sys.Fs.remove(partial.clone())? } catch { std.sys.IoError { .. } => {} }
+            fail error("card cannot be stored: $path")
+        }
+    }
+    path
+}
+
+fn check_image_kind(kind: Kind, name: str) -> () fails { Error } {
+    if !(kind is .OpenAi || kind is .OpenAiCompatible || kind is .Gemini || kind is .OpenRouter) {
+        fail error("provider $name (${kind_as_str(kind)}) cannot generate images; use openai, openai-compatible, gemini or openrouter")
+    }
+}
+
+fn b64_image_field(bytes: Vec<u8>, name: str) -> Vec<u8> fails { Error } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch { _ => fail error("$name response is not JSON") }
+    let root = std.json.Doc.root(doc)
+    let data: Option<str> = .None
+    match root.get("data") {
+        .Some(arr) => match arr.at(0) {
+            .Some(first) => match first.get("b64_json") {
+                .Some(v) => match v.as_str() { .Some(s) => data = .Some(s), .None => {} },
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    match data {
+        .None => fail error("$name response without image data"),
+        .Some(d) => {
+            let out = std.enc.base64_decode_vec(d, .Standard) catch { _ => fail error("$name image is not Base64") }
+            if out.len() == 0 { fail error("$name response without image data") }
+            out
+        }
+    }
+}
+
+fn gemini_image_field(bytes: Vec<u8>) -> Vec<u8> fails { Error } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch { _ => fail error("Gemini response is not JSON") }
+    let root = std.json.Doc.root(doc)
+    let data: Option<str> = .None
+    match root.get("steps") {
+        .Some(steps) => {
+            let it = steps.elems()
+            while it.next(steps) is .Some(step) {
+                let is_model = match step.get("type") {
+                    .Some(t) => match t.as_str() { .Some(s) => s == "model_output", .None => false },
+                    .None => false,
+                }
+                if !is_model { continue }
+                match step.get("content") {
+                    .Some(content) => {
+                        let ci = content.elems()
+                        while ci.next(content) is .Some(block) {
+                            let is_img = match block.get("type") {
+                                .Some(t) => match t.as_str() { .Some(s) => s == "image", .None => false },
+                                .None => false,
+                            }
+                            if is_img {
+                                match block.get("data") {
+                                    .Some(d) => match d.as_str() { .Some(s) => data = .Some(s), .None => {} },
+                                    .None => {}
+                                }
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        },
+        .None => {}
+    }
+    if data is .None {
+        match root.get("output_image") {
+            .Some(oi) => match oi.get("data") {
+                .Some(d) => match d.as_str() { .Some(s) => data = .Some(s), .None => {} },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    let Some(d) = data else { fail error("Gemini response without an image") }
+    let out = std.enc.base64_decode_vec(d, .Standard) catch { _ => fail error("Gemini image is not Base64") }
+    if out.len() == 0 { fail error("Gemini response without an image") }
+    out
+}
+
+fn remote_fetch(backend: Backend, model: str, prompt: str) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Env } fails { Error } {
+    let auth = backend_auth_header(backend.clone())?
+    if backend.kind is .Gemini {
+        let endpoint = "${backend.base_url}/interactions"
+        let body = "{\"model\": \"${json_escape(model)}\", \"input\": [{\"type\": \"text\", \"text\": \"${json_escape(prompt)}\"}], \"response_format\": {\"type\": \"image\", \"aspect_ratio\": \"1:1\", \"image_size\": \"2K\"}}"
+        let response = send_json_once(endpoint, auth, [("Api-Revision", GEMINI_IMAGE_REVISION)], body, wording_image(), 300000)?
+        gemini_image_field(response)?
+    } else if backend.kind is .OpenRouter {
+        let endpoint = "${backend.base_url}/images"
+        let body = "{\"model\": \"${json_escape(model)}\", \"prompt\": \"${json_escape(prompt)}\", \"n\": 1, \"aspect_ratio\": \"1:1\", \"response_format\": \"b64_json\"}"
+        let response = send_json_once(endpoint, auth, openrouter_headers(), body, wording_image(), 300000)?
+        b64_image_field(response, "OpenRouter")?
+    } else {
+        let endpoint = "${backend.base_url}/images/generations"
+        let body = if backend.kind is .OpenAiCompatible {
+            "{\"model\": \"${json_escape(model)}\", \"prompt\": \"${json_escape(prompt)}\", \"n\": 1, \"size\": \"1024x1024\", \"response_format\": \"b64_json\"}"
+        } else {
+            "{\"model\": \"${json_escape(model)}\", \"prompt\": \"${json_escape(prompt)}\", \"n\": 1, \"size\": \"1024x1024\"}"
+        }
+        let response = send_json_once(endpoint, auth, [], body, wording_image(), 300000)?
+        b64_image_field(response, "OpenAI")?
+    }
+}
+
+fn remote_generate(show: Show, dir: str, config: TtsConfig, force: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let prompt = match show.artwork_prompt {
+        .Some(p) => p.trim().clone(),
+        .None => "",
+    }
+    if prompt.len() == 0 { fail error("artwork src=\"auto\" needs a prompt") }
+    let provider = match show.artwork_provider {
+        .Some(p) => p.trim().clone(),
+        .None => "",
+    }
+    if provider.len() == 0 { fail error("artwork src=\"auto\" needs a provider") }
+    let backend = providers_resolve(config.providers, provider)?
+    check_image_kind(backend.kind, backend.name)?
+    let model = match show.artwork_model {
+        .Some(m) => m.trim().clone(),
+        .None => "",
+    }
+    if model.len() == 0 { fail error("artwork src=\"auto\" needs a model") }
+    let key = image_key([REMOTE_KEY_VERSION, "auto", kind_as_str(backend.kind), backend.base_url.clone(), model.clone(), prompt.clone()])
+    let path = std.path.join(dir, "$key.png")
+    if file_exists(path) && !force { return path }
+    let bytes = remote_fetch(backend.clone(), model, prompt) catch {
+        Error { message } => fail error("image from ${backend.name}: $message"),
+    }
+    let partial = "$path.tmp.png"
+    write_bytes_file(partial.clone(), bytes)?
+    try {
+        std.sys.Fs.rename(partial.clone(), path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail error("cannot store image: $path"),
+    }
+    path
+}
+
+pub fn image_generate(mut episode: Episode, root: str, config: TtsConfig, duration: f64, force: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } fails { Error } {
+    let variant: Option<Artwork> = match episode.show.artwork {
+        .Some(art) => artwork_parse(art),
+        .None => .None,
+    }
+    let Some(v) = variant else { return () }
+    let dir = images_dir(root)
+    make_dir_all(dir)?
+    let path = match v {
+        .Card => card_generate(episode.show.clone(), root, dir, duration, force)?,
+        .Auto => remote_generate(episode.show.clone(), dir, config, force)?,
+    }
+    let rel = strip_root(root, path)?
+    episode.show.artwork = .Some(rel)
+}

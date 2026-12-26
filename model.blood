@@ -1,0 +1,383 @@
+namespace talkmaster
+
+pub const NS: str = "urn:podml:1"
+pub const SPLICE_GAP: f64 = 0.15
+
+@derive(Copy, Eq)
+pub enum Artwork { Card, Auto }
+
+@derive(Copy, Eq)
+pub enum Role { Voice, Music, Sfx }
+
+@derive(Copy, Eq)
+pub enum Order { Cycle, Random, First }
+
+@derive(Copy, Eq)
+pub enum ShownotesKind { Text, Html, Markdown }
+
+@derive(Copy, Eq)
+pub enum PrimingMode { Error, Split, Off }
+
+@derive(Copy, Eq)
+pub enum Edge { Begin, End }
+
+@derive(Copy, Eq)
+pub enum EndsKind { First, Last, Id }
+
+@derive(Copy, Eq)
+pub enum FileFormat { Mp4, Wav, Flac, Mp3 }
+
+@derive(Copy, Eq)
+pub enum Codec { Aac, Pcm, Flac, Mp3 }
+
+@derive(Copy, Eq)
+pub enum EqKind { Peak, LowShelf, HighShelf }
+
+pub struct Show {
+    pub name: str
+    pub artwork: Option<str> = .None
+    pub artwork_credit: Option<str> = .None
+    pub artwork_copyright: Option<str> = .None
+    pub artwork_source: Option<str> = .None
+    pub artwork_prompt: Option<str> = .None
+    pub artwork_provider: Option<str> = .None
+    pub artwork_model: Option<str> = .None
+    pub artwork_color: Option<str> = .None
+    pub author: Option<str> = .None
+    pub category: Option<str> = .None
+    pub link: Option<str> = .None
+}
+
+pub struct Voice {
+    pub id: str
+    pub provider: str
+    pub model: str
+    pub name: str
+    pub style: Option<str> = .None
+    pub speed: Option<f64> = .None
+    pub pitch: Option<f64> = .None
+    pub lang: Option<str> = .None
+}
+
+pub struct Shownotes {
+    pub kind: ShownotesKind
+    pub text: str
+}
+
+pub struct Pool {
+    pub id: str
+    pub order: Order
+    pub gain: f64 = 0.0
+    pub gap: f64 = 0.0
+    pub credit: Option<str> = .None
+    pub copyright: Option<str> = .None
+    pub source: Option<str> = .None
+    pub items: Vec<Audio>
+}
+
+pub struct Style {
+    pub style: Option<str> = .None
+    pub speed: Option<f64> = .None
+    pub pitch: Option<f64> = .None
+    pub lang: Option<str> = .None
+}
+
+pub struct TimeRefOffset {
+    pub offset: f64,
+}
+
+pub struct TimeRefAnchor {
+    pub id: str
+    pub edge: Edge
+    pub offset: f64,
+}
+
+pub enum TimeRef {
+    Offset(f64),
+    Anchor { id: str, edge: Edge, offset: f64 },
+}
+
+pub enum Ends {
+    First,
+    Last,
+    Id(str),
+}
+
+pub struct Unit {
+    pub text: str
+    pub gap_after: f64 = 0.0,
+}
+
+pub struct Audio {
+    pub id: Option<str> = .None
+    pub src: str
+    pub credit: Option<str> = .None
+    pub copyright: Option<str> = .None
+    pub source: Option<str> = .None
+    pub role: Role = .Sfx
+    pub gain: f64 = 0.0
+    pub trim: Option<(f64, f64)> = .None
+    pub fade_in: f64 = 0.0
+    pub fade_out: f64 = 0.0,
+}
+
+pub struct SpeechData {
+    pub style: Style = Style {},
+    pub priming: Option<PrimingMode> = .None
+    pub speaker: str
+    pub src: Option<str> = .None
+    pub units: Vec<Unit> = []
+    pub unit_durations: Vec<f64> = []
+    pub unit_files: Vec<str> = [],
+}
+
+pub struct AudioData {
+    pub src: str
+    pub credit: Option<str> = .None
+    pub copyright: Option<str> = .None
+    pub source: Option<str> = .None
+    pub role: Role = .Sfx
+    pub gain: f64 = 0.0
+    pub trim: Option<(f64, f64)> = .None
+    pub fade_in: f64 = 0.0
+    pub fade_out: f64 = 0.0,
+}
+
+pub struct BedData {
+    pub src: str
+    pub credit: Option<str> = .None
+    pub copyright: Option<str> = .None
+    pub source: Option<str> = .None
+    pub gain: f64 = 0.0
+    pub duck: bool = true
+    pub loop_: bool = false
+    pub fade_in: f64 = 0.0
+    pub fade_out: f64 = 0.0,
+}
+
+pub struct PauseData {
+    pub time: f64,
+}
+
+pub struct SeparatorData {
+    pub pool: str
+    pub gain: Option<f64> = .None,
+}
+
+pub struct ChapterData {
+    pub title: str
+    pub img: Option<str> = .None
+    pub img_credit: Option<str> = .None
+    pub img_copyright: Option<str> = .None
+    pub img_source: Option<str> = .None
+    pub url: Option<str> = .None
+    pub hidden: bool = false,
+}
+
+pub enum NodeKind {
+    Seq,
+    Par,
+    Speech(SpeechData),
+    Audio(AudioData),
+    Bed(BedData),
+    Pause(PauseData),
+    Separator(SeparatorData),
+    Chapter(ChapterData),
+    Ad,
+}
+
+/// One timeline node in a flat arena. Children hold indices into `Episode.nodes`.
+pub struct Node {
+    pub id: Option<str> = .None
+    pub begin: Option<TimeRef> = .None
+    pub end: Option<TimeRef> = .None
+    pub endsync: Option<Ends> = .None
+    pub children: Vec<u64> = []
+    pub kind: NodeKind,
+}
+
+pub struct Mix {
+    pub loudness: f64 = -16.0
+    pub true_peak: f64 = -1.0
+    pub sample_rate: u32 = 48000
+    pub crossfade: f64 = 0.65
+    pub duck: f64 = -12.0,
+}
+
+pub struct EffectHighPass { pub frequency: f64, }
+pub struct EffectLowPass { pub frequency: f64, }
+pub struct EffectEqualizer {
+    pub kind: EqKind
+    pub frequency: f64
+    pub gain: f64
+    pub q: Option<f64> = .None
+}
+pub struct EffectCompressor {
+    pub threshold: f64
+    pub ratio: f64 = 2.0
+    pub attack: f64 = 0.020
+    pub release: f64 = 0.250
+    pub makeup: f64 = 0.0
+}
+pub struct EffectLimiter {
+    pub ceiling: f64 = -1.0
+    pub attack: f64 = 0.005
+    pub release: f64 = 0.050
+}
+
+pub enum Effect {
+    HighPass(EffectHighPass),
+    LowPass(EffectLowPass),
+    Equalizer(EffectEqualizer),
+    Compressor(EffectCompressor),
+    Limiter(EffectLimiter),
+}
+
+pub struct Postproduction {
+    pub effects: Vec<Effect> = [],
+}
+
+pub struct Output {
+    pub file: str
+    pub container: FileFormat
+    pub codec: Codec
+    pub bitrate: Option<str> = .None
+    pub channels: u8 = 2
+    pub sample_rate: Option<u32> = .None
+    pub chapters: bool = true
+    pub artwork: bool = true
+    pub video: Option<(u32, u32)> = .None
+    pub image: Option<str> = .None,
+}
+
+pub struct Conflict {
+    pub a: str
+    pub b: str
+    pub action: Option<PrimingMode> = .None,
+}
+
+pub struct Priming {
+    pub mode: Option<PrimingMode> = .None
+    pub conflicts: Vec<Conflict> = [],
+}
+
+pub struct PronRuleSub {
+    pub wrong: str
+    pub say: str
+}
+pub struct PronRuleRule {
+    pub pattern: str
+    pub replace: str
+    pub flags: str = ""
+}
+pub struct PronRuleSayAs {
+    pub interpret: str
+}
+pub struct PronRuleProtect {
+    pub term: str
+}
+
+pub enum PronRule {
+    Sub(PronRuleSub),
+    Rule(PronRuleRule),
+    SayAs(PronRuleSayAs),
+    Protect(PronRuleProtect),
+}
+
+pub struct PronLayer {
+    pub lang: Option<str> = .None
+    pub rules: Vec<PronRule> = [],
+}
+
+pub struct Episode {
+    pub date: str
+    pub lang: str
+    pub seed: i64
+    pub priming: PrimingMode = .Error
+    pub show: Show
+    pub title: Option<str> = .None
+    pub shownotes: Option<Shownotes> = .None
+    pub voices: Vec<Voice> = []
+    pub pools: Vec<Pool> = []
+    pub pronunciation: Vec<PronLayer> = []
+    pub priming_block: Option<Priming> = .None
+    pub mix: Mix = Mix {}
+    pub postproduction: Postproduction = Postproduction {}
+    pub timeline_root: u64 = 0
+    pub nodes: Vec<Node> = []
+    pub outputs: Vec<Output> = [],
+}
+
+pub fn codec_default_for(container: FileFormat) -> Codec {
+    match container {
+        .Mp4 => .Aac,
+        .Wav => .Pcm,
+        .Flac => .Flac,
+        .Mp3 => .Mp3,
+    }
+}
+
+pub fn codec_fits(container: FileFormat, codec: Codec) -> bool {
+    match container {
+        .Mp4 => codec is .Aac,
+        .Wav => codec is .Pcm,
+        .Flac => codec is .Flac,
+        .Mp3 => codec is .Mp3,
+    }
+}
+
+pub fn codec_lossy(codec: Codec) -> bool {
+    codec is .Aac || codec is .Mp3
+}
+
+pub fn artwork_parse(value: str) -> Option<Artwork> {
+    match value.trim() {
+        "card" => .Some(.Card),
+        "auto" => .Some(.Auto),
+        _ => .None,
+    }
+}
+
+pub fn artwork_as_str(a: Artwork) -> str {
+    match a {
+        .Card => "card",
+        .Auto => "auto",
+    }
+}
+
+pub fn role_parse(value: str) -> Option<Role> {
+    match value {
+        "voice" => .Some(.Voice),
+        "music" => .Some(.Music),
+        "sfx" => .Some(.Sfx),
+        _ => .None,
+    }
+}
+
+pub fn voice_index(e: Episode, id: str) -> Option<u64> {
+    for i in 0..e.voices.len() {
+        if e.voices[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn pool_index(e: Episode, id: str) -> Option<u64> {
+    for i in 0..e.pools.len() {
+        if e.pools[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn node_kind_name(n: Node) -> str {
+    match n.kind {
+        .Seq => "seq",
+        .Par => "par",
+        .Speech(_) => "speech",
+        .Audio(_) => "audio",
+        .Bed(_) => "bed",
+        .Pause(_) => "pause",
+        .Separator(_) => "separator",
+        .Chapter(_) => "chapter",
+        .Ad => "ad",
+    }
+}

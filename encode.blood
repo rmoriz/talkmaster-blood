@@ -1,0 +1,301 @@
+namespace talkmaster
+
+const VIDEO_FPS: str = "10"
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c < 0x20 {
+            out.push_str("\\u00")
+            let one: [u8; 1] = [c]
+            out.push_str(std.enc.hex_str(one))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn push_json_str(mut out: str, key: str, value: Option<str>, comma: bool) {
+    if value is .Some(v) {
+        let s = match value { .Some(x) => x, .None => "" }
+        if out.len() > 0 && comma { out.push(",") }
+        out.push("\"$key\": \"${json_escape(s)}\"")
+    }
+}
+
+fn push_json_str_req(mut out: str, key: str, value: str, comma: bool) {
+    if out.len() > 0 && comma { out.push(",") }
+    out.push("\"$key\": \"${json_escape(value)}\"")
+}
+
+fn push_json_num(mut out: str, key: str, value: f64, comma: bool) {
+    if out.len() > 0 && comma { out.push(",") }
+    out.push("\"$key\": ${fmt_json_f64(value)}")
+}
+
+fn clean_meta(value: str) -> str {
+    value.replace("\n", " ").replace("\r", " ").replace("=", "-")
+}
+
+fn write_meta(path: str, chapters: Vec<ChapterMark>, duration: f64, title: Option<str>) needs { std.sys.Fs } fails { Error } {
+    let out: str = ";FFMETADATA1\n"
+    if title is .Some(t) {
+        let tv = match title { .Some(x) => x, .None => "" }
+        out.push("title=${clean_meta(tv)}\n")
+    }
+    for i in 0..chapters.len() {
+        let ch = chapters[i]
+        let end = if i + 1 < chapters.len() { chapters[i + 1].start } else { duration }
+        out.push("[CHAPTER]\n")
+        out.push("TIMEBASE=1/1000\n")
+        out.push("START=${round_u64(ch.start * 1000.0)}\n")
+        out.push("END=${round_u64(end * 1000.0)}\n")
+        out.push("title=${clean_meta(ch.title)}\n")
+    }
+    write_text_file(path, out)?
+}
+
+fn audio_codec_name(codec: Codec) -> str {
+    match codec {
+        .Aac => "aac",
+        .Pcm => "pcm_s16le",
+        .Flac => "flac",
+        .Mp3 => "libmp3lame",
+    }
+}
+
+fn push_audio_output(mut args: Vec<str>, output: Output, meta_index: Option<u64>) {
+    args.push("-c:a")
+    args.push(audio_codec_name(output.codec))
+    if codec_lossy(output.codec) {
+        let bitrate = match output.bitrate { .Some(b) => b.clone(), .None => "128k" }
+        args.push("-b:a")
+        args.push(bitrate)
+    }
+    args.push("-ac")
+    args.push("${output.channels}")
+    if output.sample_rate is .Some(r) {
+        let rate = match output.sample_rate { .Some(v) => v, .None => 0 }
+        args.push("-ar")
+        args.push("$rate")
+    }
+    if meta_index is .Some(mi) {
+        let idx = match meta_index { .Some(v) => v, .None => 0 }
+        args.push("-map_metadata")
+        args.push("$idx")
+    }
+}
+
+fn push_cover(mut args: Vec<str>, index: u64) {
+    args.push("-map")
+    args.push("${index}:v:0")
+    args.push("-c:v")
+    args.push("copy")
+    args.push("-disposition:v:0")
+    args.push("attached_pic")
+}
+
+fn push_video_output(mut args: Vec<str>, size: (u32, u32), duration: f64) {
+    let width = size.0
+    let height = size.1
+    let filter = "[1:v]split=2[bg][fg];[bg]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},boxblur=luma_radius=40:luma_power=2,eq=brightness=-0.06[bgb];[fg]scale=${width}:${height}:force_original_aspect_ratio=decrease[fgs];[bgb][fgs]overlay=(W-w)/2:(H-h)/2,format=yuv420p,loop=loop=-1:size=1:start=0,fps=$VIDEO_FPS[v]"
+    args.push("-filter_complex")
+    args.push(filter)
+    args.push("-map")
+    args.push("[v]")
+    args.push("-c:v")
+    args.push("libx264")
+    args.push("-preset")
+    args.push("ultrafast")
+    args.push("-tune")
+    args.push("stillimage")
+    args.push("-crf")
+    args.push("18")
+    args.push("-profile:v")
+    args.push("high")
+    args.push("-t")
+    args.push(fmt_fixed(duration, 3))
+    args.push("-shortest")
+    args.push("-movflags")
+    args.push("+faststart")
+}
+
+struct EncodeInputs {
+    args: Vec<str>
+    has_still: bool
+    cover_index: Option<u64>
+    meta_index: Option<u64>,
+}
+
+fn encode_inputs(episode: Episode, output: Output, mix_path: str, meta: Option<str>, root: str) -> EncodeInputs {
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y", "-i", mix_path.clone()]
+    let still_path: Option<str> = if output.video is .Some(_) {
+        match output.image {
+            .Some(img) => .Some(std.path.join(root, img)),
+            .None => match episode.show.artwork {
+                .Some(art) => .Some(std.path.join(root, art)),
+                .None => .None,
+            },
+        }
+    } else { .None }
+    let has_still = still_path is .Some(_)
+    if still_path is .Some(p) {
+        let path = match still_path { .Some(v) => v, .None => "" }
+        args.push("-framerate")
+        args.push(VIDEO_FPS.clone())
+        args.push("-i")
+        args.push(path)
+    }
+    let next_input: u64 = 1
+    if has_still { next_input = 2 }
+    let cover_path: Option<str> = if output.container is .Mp4 && output.artwork && output.video is .None {
+        match episode.show.artwork {
+            .Some(art) => .Some(std.path.join(root, art)),
+            .None => .None,
+        }
+    } else { .None }
+    let cover_index: Option<u64> = .None
+    if cover_path is .Some(p) {
+        let path = match cover_path { .Some(v) => v, .None => "" }
+        cover_index = .Some(next_input)
+        next_input += 1
+        args.push("-i")
+        args.push(path)
+    }
+    let meta_index: Option<u64> = .None
+    if meta is .Some(p) {
+        let path = match meta { .Some(v) => v.clone(), .None => "" }
+        meta_index = .Some(next_input)
+        args.push("-i")
+        args.push(path)
+    }
+    EncodeInputs { args, has_still, cover_index, meta_index }
+}
+
+fn encode_one(episode: Episode, output: Output, mix_path: str, target: str, meta: Option<str>, root: str, duration: f64) needs { std.sys.Process } fails { Error } {
+    let inputs = encode_inputs(episode, output.clone(), mix_path, meta, root)
+    let args = inputs.args
+    args.push("-map")
+    args.push("0:a:0")
+    if output.video is .Some(size) {
+        let sz: (u32, u32) = match output.video { .Some(v) => v, .None => (0, 0) }
+        if inputs.has_still { push_video_output(mut args, sz, duration) }
+    }
+    if inputs.cover_index is .Some(ci) {
+        let idx = match inputs.cover_index { .Some(v) => v, .None => 0 }
+        push_cover(mut args, idx)
+    }
+    push_audio_output(mut args, output, inputs.meta_index)
+    args.push(target.clone())
+    let cmd = std.sys.command("ffmpeg")
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail error("ffmpeg cannot be executed") }
+    if !(out.status is .Code { code: 0 }) {
+        fail error("ffmpeg fails for $target: ${out.stderr.trim()}")
+    }
+}
+
+fn shownotes_type(kind: ShownotesKind) -> str {
+    match kind { .Text => "text", .Html => "html", .Markdown => "markdown" }
+}
+
+fn write_cues(target: str, resolved: Resolved, chapters: Vec<ChapterMark>, episode: Episode) needs { std.sys.Fs } fails { Error } {
+    let out: str = "{\n"
+    out.push("  \"duration\": ${fmt_json_f64(resolved.duration)},\n")
+    out.push("  \"chapters\": [")
+    for i in 0..chapters.len() {
+        let ch = chapters[i]
+        let end = if i + 1 < chapters.len() { chapters[i + 1].start } else { resolved.duration }
+        if i == 0 { out.push("\n") } else { out.push(",\n") }
+        out.push("    {\n")
+        let body: str = ""
+        push_json_num(mut body, "start", ch.start, false)
+        push_json_num(mut body, "end", end, true)
+        push_json_str_req(mut body, "title", ch.title, true)
+        push_json_str(mut body, "img", ch.img, true)
+        push_json_str(mut body, "img_credit", ch.img_credit, true)
+        push_json_str(mut body, "img_copyright", ch.img_copyright, true)
+        push_json_str(mut body, "img_source", ch.img_source, true)
+        push_json_str(mut body, "url", ch.url, true)
+        out.push("      $body\n")
+        out.push("    }")
+    }
+    if chapters.len() > 0 { out.push("\n  ") }
+    out.push("],\n")
+    out.push("  \"ads\": [")
+    for i in 0..resolved.ads.len() {
+        let ad = resolved.ads[i]
+        if i == 0 { out.push("\n") } else { out.push(",\n") }
+        out.push("    {\n")
+        let body: str = ""
+        push_json_num(mut body, "start", ad.start, false)
+        push_json_num(mut body, "end", ad.end, true)
+        out.push("      $body,\n")
+        out.push("      \"filled\": ${ad.filled}\n")
+        out.push("    }")
+    }
+    if resolved.ads.len() > 0 { out.push("\n  ") }
+    out.push("]")
+    if episode.shownotes is .Some(notes) {
+        let n = match episode.shownotes { .Some(v) => v, .None => Shownotes { kind: .Text, text: "" } }
+        out.push(",\n  \"shownotes\": {\n")
+        out.push("    \"type\": \"${shownotes_type(n.kind)}\",\n")
+        out.push("    \"text\": \"${json_escape(n.text)}\"\n")
+        out.push("  }")
+    }
+    let credit = episode.show.artwork_credit
+    let copyright = episode.show.artwork_copyright
+    let source = episode.show.artwork_source
+    if credit is .Some(_) || copyright is .Some(_) || source is .Some(_) {
+        out.push(",\n  \"artwork\": {\n")
+        let body: str = ""
+        push_json_str(mut body, "credit", credit, false)
+        push_json_str(mut body, "copyright", copyright, true)
+        push_json_str(mut body, "source", source, true)
+        out.push("    $body\n")
+        out.push("  }")
+    }
+    out.push("\n}\n")
+    let path = "${target}.cues.json"
+    write_text_file(path, out)?
+}
+
+pub fn encode_all(episode: Episode, resolved: Resolved, mix_path: str, base: str, root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let chapters: Vec<ChapterMark> = Vec.new()
+    for ch in resolved.chapters {
+        if !ch.hidden { chapters.push(ch.clone()) }
+    }
+    let need_meta = false
+    for out in episode.outputs {
+        if out.container is .Mp4 && out.chapters && chapters.len() > 0 { need_meta = true }
+    }
+    let meta: Option<str> = .None
+    if need_meta {
+        let dir = std.path.join(root, ".talkmaster")
+        make_dir_all(dir)?
+        let path = std.path.join(dir, "chapters.txt")
+        write_meta(path, chapters.clone(), resolved.duration, episode.title)?
+        meta = .Some(path)
+    }
+    let written: Vec<str> = Vec.new()
+    for output in episode.outputs {
+        let target = std.path.join(base, output.file)
+        let par = std.path.parent(target) catch { _ => "" }
+        if par.len() > 0 { make_dir_all(par)? }
+        let meta_for: Option<str> = if output.container is .Mp4 && output.chapters && meta is .Some(_) { meta.clone() } else { .None }
+        encode_one(episode, output, mix_path, target.clone(), meta_for, root, resolved.duration)?
+        write_cues(target.clone(), resolved.clone(), chapters.clone(), episode)?
+        if file_exists(target) { written.push(target) }
+    }
+    written
+}

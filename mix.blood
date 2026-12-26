@@ -1,0 +1,441 @@
+namespace talkmaster
+
+const SEGMENT: f64 = 120.0
+
+struct Source {
+    path: str
+    chain: str
+    start: f64
+    duration: f64
+    duck: bool
+    loop_: bool,
+}
+
+fn base_args() -> Vec<str> {
+    ["-hide_banner", "-loglevel", "error", "-y"]
+}
+
+fn count_inputs(args: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for a in args { if a == "-i" { n += 1 } }
+    n
+}
+
+fn push_input(mut args: Vec<str>, path: str, loop_: bool) -> u64 {
+    let index = count_inputs(args)
+    if loop_ {
+        args.push("-stream_loop")
+        args.push("-1")
+    }
+    args.push("-i")
+    args.push(path.clone())
+    index
+}
+
+pub fn run_ffmpeg(args: Vec<str>) -> () needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => fail error("ffmpeg cannot be executed"),
+    }
+    if !(out.status is .Code { code: 0 }) {
+        fail error("ffmpeg fails: ${out.stderr.trim()}")
+    }
+}
+
+fn run_ffmpeg_in(args: Vec<str>, cwd: str) -> () needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffmpeg")
+    if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => fail error("ffmpeg cannot be executed"),
+    }
+    if !(out.status is .Code { code: 0 }) {
+        fail error("ffmpeg fails: ${out.stderr.trim()}")
+    }
+}
+
+pub fn effect_filter(effect: Effect) -> str {
+    match effect {
+        .HighPass(h) => "highpass=f=${fmt_json_f64(h.frequency)}",
+        .LowPass(l) => "lowpass=f=${fmt_json_f64(l.frequency)}",
+        .Equalizer(eq) => match eq.kind {
+            .Peak => {
+                let q = match eq.q { .Some(v) => v, .None => 1.0 }
+                "equalizer=f=${fmt_json_f64(eq.frequency)}:t=q:w=${fmt_json_f64(q)}:g=${fmt_json_f64(eq.gain)}"
+            },
+            .LowShelf => "bass=g=${fmt_json_f64(eq.gain)}:f=${fmt_json_f64(eq.frequency)}",
+            .HighShelf => "treble=g=${fmt_json_f64(eq.gain)}:f=${fmt_json_f64(eq.frequency)}",
+        },
+        .Compressor(c) => {
+            let makeup = std.f64.pow(10.0, c.makeup / 20.0)
+            "acompressor=threshold=${fmt_json_f64(c.threshold)}dB:ratio=${fmt_json_f64(c.ratio)}:attack=${fmt_fixed(c.attack * 1000.0, 3)}:release=${fmt_fixed(c.release * 1000.0, 3)}:makeup=${fmt_fixed(makeup, 4)}"
+        },
+        .Limiter(l) => {
+            let limit = std.f64.pow(10.0, l.ceiling / 20.0)
+            "alimiter=limit=${fmt_fixed(limit, 5)}:attack=${fmt_fixed(l.attack * 1000.0, 3)}:release=${fmt_fixed(l.release * 1000.0, 3)}:level=false:latency=true"
+        }
+    }
+}
+
+pub fn mix_windows(total: f64) -> Vec<(f64, f64)> {
+    let windows: Vec<(f64, f64)> = Vec.new()
+    let start: f64 = 0.0
+    while start < total {
+        let end = fmin(start + SEGMENT, total)
+        windows.push((start, end))
+        start = end
+    }
+    windows
+}
+
+fn clip_chain(clip: Clip, rate: u32) -> str {
+    let chain: str = ""
+    if clip.trim is .Some(tr) {
+        let start = tr.0
+        let end = tr.1
+        chain.push("atrim=start=$start:end=$end,asetpts=PTS-STARTPTS,")
+    } else if clip.bed && clip.duration > 0.0 {
+        chain.push("apad,atrim=0:${clip.duration},asetpts=PTS-STARTPTS,")
+    }
+    if clip.gain_db != 0.0 {
+        chain.push("volume=${clip.gain_db}dB,")
+    }
+    if std.f64.abs(clip.speed - 1.0) > 1e-12 {
+        chain.push("atempo=${clamp_f64(clip.speed, 0.5, 2.0)},")
+    }
+    if clip.fade_in > 0.0 {
+        chain.push("afade=t=in:st=0:d=${clip.fade_in},")
+    }
+    if clip.fade_out > 0.0 {
+        let start = fmax(clip.duration - clip.fade_out, 0.0)
+        chain.push("afade=t=out:st=$start:d=${clip.fade_out},")
+    }
+    chain.push("aresample=$rate,aformat=sample_fmts=fltp:channel_layouts=stereo")
+    chain
+}
+
+struct Placed {
+    path: str
+    chain: str
+    loop_: bool,
+}
+
+fn place(source: Source, window: (f64, f64)) -> Option<Placed> {
+    let from = window.0
+    let to = window.1
+    let begin = fmax(source.start, from)
+    let end = fmin(source.start + source.duration, to)
+    if end <= begin { return .None }
+    let front = begin - source.start
+    let offset = round_u64((begin - from) * 1000.0)
+    let chain = "${source.chain},atrim=start=$front:end=${front + end - begin},asetpts=PTS-STARTPTS,adelay=$offset|$offset"
+    .Some(Placed { path: source.path.clone(), chain, loop_: source.loop_ })
+}
+
+fn probe_duration(path: str) -> f64 needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffprobe")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-show_entries")
+    std.sys.arg(mut cmd, "format=duration")
+    std.sys.arg(mut cmd, "-of")
+    std.sys.arg(mut cmd, "default=nw=1:nk=1")
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail error("ffprobe cannot be executed") }
+    if !(out.status is .Code { code: 0 }) {
+        fail error("ffprobe fails for $path: ${out.stderr.trim()}")
+    }
+    let v = std.num.parse_f64(out.stdout.trim()) catch { _ => fail error("ffprobe without a duration for $path") }
+    v
+}
+
+fn prepare_loop(source: str, rate: u32, parts: str, counter: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let target = std.path.join(parts, "loop-$counter.wav")
+    let length = probe_duration(source)?
+    let crossfade = fmin(0.02, length / 4.0)
+    if crossfade < 0.01 {
+        let bytes = read_bytes_file(source)?
+        write_bytes_file(target, bytes)?
+        return target
+    }
+    let start = length - crossfade
+    let format = "aresample=$rate,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    let filter = "[0:a]$format,asplit=3[t0][t1][t2];[t0]atrim=start=$start:end=$length,asetpts=PTS-STARTPTS[out];[t1]atrim=start=0:end=$crossfade,asetpts=PTS-STARTPTS[head];[t2]atrim=start=$crossfade:end=$start,asetpts=PTS-STARTPTS[main];[out][head]acrossfade=d=$crossfade:c1=tri:c2=tri[seam];[seam][main]concat=n=2:v=0:a=1[prepared]"
+    let args = base_args()
+    args.push("-i")
+    args.push(source.clone())
+    args.push("-filter_complex")
+    args.push(filter)
+    args.push("-map")
+    args.push("[prepared]")
+    args.push("-c:a")
+    args.push("pcm_s16le")
+    args.push(target.clone())
+    run_ffmpeg(args)?
+    target
+}
+
+struct Buses {
+    voice: Vec<Source>
+    music: Vec<Source>
+    beds: Vec<Source>,
+}
+
+fn bus_sources(resolved: Resolved, rate: u32, parts: str) -> Buses needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let voice: Vec<Source> = Vec.new()
+    let music: Vec<Source> = Vec.new()
+    let beds: Vec<Source> = Vec.new()
+    let loops: u64 = 0
+    for clip in resolved.clips {
+        let path = clip.path.clone()
+        if clip.loop_ {
+            path = prepare_loop(clip.path, rate, parts, loops)?
+            loops += 1
+        }
+        let src = Source {
+            path, chain: clip_chain(clip.clone(), rate),
+            start: fmax(clip.start, 0.0), duration: clip.duration,
+            duck: clip.duck, loop_: clip.loop_,
+        }
+        if clip.bed {
+            if clip.duration > 0.0 { beds.push(src) }
+        } else if clip.role is .Voice {
+            voice.push(src)
+        } else {
+            music.push(src)
+        }
+    }
+    Buses { voice, music, beds }
+}
+
+fn mix_window(placed: Vec<Placed>, window: (f64, f64), rate: u32, sidechain: Option<str>, target: str) -> () needs { std.sys.Process } fails { Error } {
+    let args = base_args()
+    let filters: Vec<str> = Vec.new()
+    let labels: Vec<str> = Vec.new()
+    for i in 0..placed.len() {
+        let p = placed[i]
+        let input = push_input(mut args, p.path, p.loop_)
+        let label = "[c$i]"
+        filters.push("[${input}:a]${p.chain}${label}")
+        labels.push(label)
+    }
+    let bus: str = ""
+    for l in labels { bus.push(l) }
+    if labels.len() > 1 {
+        filters.push("${bus}amix=inputs=${labels.len()}:duration=longest:normalize=0[bus]")
+        bus = "[bus]"
+    }
+    let length = window.1 - window.0
+    match sidechain {
+        .Some(side) => {
+            let input = push_input(mut args, side, false)
+            filters.push("[${input}:a]apad=whole_dur=$length,atrim=0:$length,asetpts=PTS-STARTPTS[side]")
+            filters.push("${bus}[side]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=120[out]")
+        },
+        .None => {
+            filters.push("${bus}anull[busout]")
+        }
+    }
+    let tail = if sidechain is .Some(_) { "[out]" } else { "[busout]" }
+    filters.push("${tail}apad=whole_dur=$length,atrim=0:$length,asetpts=PTS-STARTPTS[out]")
+    let joined: str = ""
+    for i in 0..filters.len() {
+        if i > 0 { joined.push(";") }
+        joined.push(filters[i])
+    }
+    args.push("-filter_complex")
+    args.push(joined)
+    args.push("-map")
+    args.push("[out]")
+    args.push("-c:a")
+    args.push("pcm_f32le")
+    args.push("-ar")
+    args.push("$rate")
+    args.push(target.clone())
+    run_ffmpeg(args)?
+}
+
+fn render_bus(name: str, sources: Vec<Source>, windows: Vec<(f64, f64)>, rate: u32, ducking: bool, voices: Vec<Option<str>>, parts: str) -> Vec<Option<str>> needs { std.sys.Process } fails { Error } {
+    let out: Vec<Option<str>> = Vec.new()
+    for i in 0..windows.len() {
+        let window = windows[i]
+        let placed: Vec<Placed> = Vec.new()
+        for s in sources {
+            match place(s.clone(), window) {
+                .Some(p) => placed.push(p),
+                .None => {}
+            }
+        }
+        if placed.len() == 0 {
+            out.push(.None)
+            continue
+        }
+        let file = std.path.join(parts, "${name}-$i.wav")
+        let side: Option<str> = .None
+        if ducking && i < voices.len() {
+            side = voices[i].clone()
+        }
+        mix_window(placed, window, rate, side, file.clone())?
+        out.push(.Some(file))
+    }
+    out
+}
+
+fn silence_window(window: (f64, f64), rate: u32, target: str) -> () needs { std.sys.Process } fails { Error } {
+    let length = window.1 - window.0
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=$rate:cl=stereo", "-t", fmt_fixed(length, 3), "-c:a", "pcm_f32le", "-ar", "$rate", target.clone()]
+    run_ffmpeg(args)?
+}
+
+fn combine_windows(voices: Vec<Option<str>>, music: Vec<Option<str>>, beds: Vec<Option<str>>, windows: Vec<(f64, f64)>, rate: u32, parts: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let segments: Vec<str> = Vec.new()
+    for i in 0..windows.len() {
+        let window = windows[i]
+        let present: Vec<str> = Vec.new()
+        if voices[i] is .Some(p) { present.push(p.clone()) }
+        if music[i] is .Some(p) { present.push(p.clone()) }
+        if beds[i] is .Some(p) { present.push(p.clone()) }
+        let segment = std.path.join(parts, "segment-$i.wav")
+        if present.len() == 0 {
+            silence_window(window, rate, segment.clone())?
+        } else if present.len() == 1 {
+            try {
+                std.sys.Fs.rename(present[0], segment.clone())?
+            } catch {
+                std.sys.IoError { .. } => fail error("cannot rename mix window"),
+            }
+        } else {
+            amix_files(present, rate, window.1 - window.0, segment.clone())?
+        }
+        segments.push(segment)
+    }
+    segments
+}
+
+fn amix_files(files: Vec<str>, rate: u32, length: f64, target: str) -> () needs { std.sys.Process } fails { Error } {
+    let args = base_args()
+    let labels: Vec<str> = Vec.new()
+    for f in files {
+        let index = push_input(mut args, f, false)
+        labels.push("[$index:a]")
+    }
+    let all: str = ""
+    for l in labels { all.push(l) }
+    let filter = "${all}amix=inputs=${files.len()}:duration=longest:normalize=0,apad=whole_dur=$length,atrim=0:$length[out]"
+    args.push("-filter_complex")
+    args.push(filter)
+    args.push("-map")
+    args.push("[out]")
+    args.push("-c:a")
+    args.push("pcm_f32le")
+    args.push("-ar")
+    args.push("$rate")
+    args.push(target.clone())
+    run_ffmpeg(args)?
+}
+
+fn measured_integrated(text: str) -> Option<f64> {
+    let lines = usplit_lines(text)
+    let last: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].contains("I:") { last = .Some(i) }
+    }
+    let Some(idx) = last else { return .None }
+    let words = words(lines[idx])
+    for w in words {
+        let parsed: Result<f64, std.Malformed> = try { std.num.parse_f64(w)? }
+        match parsed {
+            .Ok(v) => return .Some(v),
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+fn loudness_gain(programme: str, mix: Mix) -> f64 needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-nostats")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, programme)
+    std.sys.arg(mut cmd, "-af")
+    std.sys.arg(mut cmd, "ebur128=peak=true")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "null")
+    std.sys.arg(mut cmd, "-")
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail error("ffmpeg cannot be executed") }
+    if !(out.status is .Code { code: 0 }) {
+        fail error("loudness cannot be measured: ${out.stderr.trim()}")
+    }
+    match measured_integrated(out.stderr) {
+        .None => 0.0,
+        .Some(integrated) => {
+            if !std.f64.is_finite(integrated) { return 0.0 }
+            clamp_f64(mix.loudness - integrated, -24.0, 18.0)
+        }
+    }
+}
+
+fn postprocess(programme: str, target: str, mix: Mix, post: Postproduction, rate: u32) -> () needs { std.sys.Process } fails { Error } {
+    let gain = loudness_gain(programme, mix)?
+    let chain: str = "volume=${gain}dB"
+    for effect in post.effects {
+        if effect is .Limiter(_) {
+            chain.push(",")
+            chain.push(effect_filter(effect))
+        }
+    }
+    chain.push(",")
+    let final_limit = std.f64.pow(10.0, (mix.true_peak - 1.0) / 20.0)
+    chain.push("alimiter=limit=${fmt_fixed(final_limit, 5)}:attack=5:release=50:level=false:latency=true")
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y", "-i", programme.clone(), "-af", chain, "-c:a", "pcm_s16le", "-ar", "$rate", "-ac", "2", target.clone()]
+    run_ffmpeg(args)?
+}
+
+pub fn mix_audio(resolved: Resolved, mix: Mix, post: Postproduction, target: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    if resolved.clips.len() == 0 { fail error("no clips to mix") }
+    let mix_parent = std.path.parent(target) catch { _ => fail error("mix target has no parent: $target") }
+    make_dir_all(mix_parent)?
+    let total: f64 = 0.0
+    for clip in resolved.clips { total = fmax(total, clip.start + clip.duration) }
+    let rate = mix.sample_rate
+    let windows = mix_windows(total)
+    let parts = std.path.join(mix_parent, "mix.parts")
+    make_dir_all(parts)?
+    let buses = bus_sources(resolved, rate, parts)?
+    let voices = render_bus("voice", buses.voice, windows.clone(), rate, false, [], parts)?
+    let music = render_bus("music", buses.music, windows.clone(), rate, false, [], parts)?
+    let ducking: bool = false
+    for b in buses.beds { if b.duck { ducking = true } }
+    let beds = render_bus("bed", buses.beds, windows.clone(), rate, ducking, voices.clone(), parts)?
+    let segments = combine_windows(voices, music, beds, windows, rate, parts)?
+    let list = std.path.join(parts, "segments.txt")
+    let lines: str = ""
+    for seg in segments { lines.push("file '$seg'\n") }
+    write_text_file(list, lines)?
+    let non_limiters: Vec<str> = Vec.new()
+    for effect in post.effects {
+        if !(effect is .Limiter(_)) { non_limiters.push(effect_filter(effect)) }
+    }
+    let joined = std.text.join(non_limiters, ",")
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list]
+    if joined.len() > 0 {
+        args.push("-af")
+        args.push(joined)
+    }
+    let programme = std.path.join(parts, "programme.wav")
+    args.push("-c:a")
+    args.push("pcm_f32le")
+    args.push("-ar")
+    args.push("$rate")
+    args.push("-ac")
+    args.push("2")
+    args.push(programme.clone())
+    run_ffmpeg(args)?
+    postprocess(programme, target, mix, post, rate)?
+    let keep = std.sys.Env.var("TALKMASTER_KEEP_PARTS") is .Some(_)
+    if !keep {
+        try { std.sys.Fs.remove_tree(parts)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
